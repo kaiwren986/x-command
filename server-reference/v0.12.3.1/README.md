@@ -20,5 +20,6 @@ topology/snapshot/route adapters. They depend on the Living Universe
 industrial services and normal EveJS configuration, game-store, chat, and
 secondary-service systems.
 
-Use [the integration guide](../../docs/INTEGRATION.md) as the porting
-checklist. Do not copy this directory directly into a play server.
+Use [the current versioned overlay](../../bridge/v0.2.2-evejs-v0.12.3.1/)
+for public Living Universe v0.2.2. Keep this directory only as a porting and
+history reference, and do not copy it directly into a play server.

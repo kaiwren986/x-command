@@ -67,6 +67,19 @@ association and never commit its project ID.
 
 ## Server work
 
-Read [EveJS integration](INTEGRATION.md) before changing the reference server
-code. The files in `server-reference/` are intentionally isolated so nobody
-can mistake them for a complete EveJS distribution or a current installer.
+Read [EveJS integration](INTEGRATION.md) before changing server code. The
+installable payload is under `bridge/v0.2.2-evejs-v0.12.3.1/files/`; the
+`server-reference/` directory is historical.
+
+When the bridge or frontend bundle changes:
+
+1. run `npm run build:evejs`;
+2. replace the packaged `server/assets/x-command/` payload;
+3. update every packaged SHA-256 in `manifest.json`;
+4. install onto a fresh copy of the exact public v0.2.2 release;
+5. run all focused verifiers and listener/API/static-UI smoke tests;
+6. uninstall and prove every shared baseline hash is restored; and
+7. run `npm run check` before opening the pull request.
+
+Do not relax the baseline hashes to make a modified target install. Add and
+test a new versioned overlay when the public Living Universe source changes.

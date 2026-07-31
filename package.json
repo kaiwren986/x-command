@@ -1,7 +1,7 @@
 {
   "name": "x-command",
-  "version": "0.1.0",
-  "description": "Community-maintained X Command dashboard and EveJS integration reference.",
+  "version": "0.2.0",
+  "description": "Community-maintained X Command dashboard and installable X-Eve Living Universe server bridge.",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -22,7 +22,8 @@
     "start": "vinext start",
     "test": "npm run build && node --test tests/rendered-html.test.mjs",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
-    "check": "npm run lint && npm test && npm run build:evejs"
+    "check:bridge": "node tools/x-command-bridge.mjs check-package",
+    "check": "npm run lint && npm test && npm run build:evejs && npm run check:bridge"
   },
   "dependencies": {
     "next": "16.2.12",

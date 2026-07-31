@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "overlayVersion": "0.2.0",
+  "targetRelease": "X-Eve Living Universe v0.2.2",
+  "targetEveJsVersion": "v0.12.3.1",
+  "targetRepository": "https://github.com/kaiwren986/evejs-living-universe",
+  "targetTag": "v0.2.2",
+  "sharedFiles": [
+    {
+      "path": "server/src/config/index.js",
+      "baselineSha256": "80E2AF44DC5A3F6C394A72D8A0D2703387B47D46F73788FD7D85E6492DE696DC",
+      "installedSha256": "7C590BA01424173FB23439048FBB8C3DBB594AC195D90C639A1A95A7B9713D85"
+    },
+    {
+      "path": "server/src/services/chat/chatCommands.js",
+      "baselineSha256": "A8DD41BCEC7B1ED17798AE606C2398F158D3C98D1A284E755D7F8B3578C0C3C5",
+      "installedSha256": "1BC9582D3AA9CAFA4B0B6962A53D10188EADB51DD8F102057BCF40B8B913C786"
+    },
+    {
+      "path": "server/src/gameStore/index.js",
+      "baselineSha256": "4E91711AA57B2A13B4648ABFCD9809C4092AFAFAB10165095FB3176F906D44FB",
+      "installedSha256": "BCD2E33648B255F1CD63A92B796BB8A22D503DBB7ADD07BB6A84A02231C3D169"
+    },
+    {
+      "path": "server/src/gameStore/sqliteStore.js",
+      "baselineSha256": "E57D6E836822C2FCC9FDC6BBFF94948B07E315546431A00708C935D0B4FA52C0",
+      "installedSha256": "A5704E0617EA5E4626A89B944509EF23F2C85054460B000D7266117217E3EE98"
+    },
+    {
+      "path": "server/src/gameStore/tableOwnership.js",
+      "baselineSha256": "6694FD181C66A9CE2E7DF93B1C24CFAEF64E49353112AA2FFC60029F35A13966",
+      "installedSha256": "0401CE5E133D9C3DCD6A5D1136CA056C4C089931CA716D5AABA75F2A0BEAC27C"
+    },
+    {
+      "path": "compose.yaml",
+      "baselineSha256": "7492471139A278FAB3D45378240986C957B17DDBA602DE2DBDC4DC27DBBC1A99",
+      "installedSha256": "3CA145CB0EA10B3F336A48D6ECA8FA1DD2C8AADE936F87C1D543FED2466E08EF"
+    }
+  ],
+  "addedFiles": [
+    { "path": "server/assets/x-command/assets/index-CBiB6eNy.css", "sha256": "60B721E9AA1BAAAE68E5BE980D6A00FF9A0543673A7257B26F89E1BE1ACFBB75" },
+    { "path": "server/assets/x-command/assets/index-CG2pp9Po.js", "sha256": "E79CF187A3452E0BB9E11A603110E740C49125265BC3A10FEBFC523EE0BC570C" },
+    { "path": "server/assets/x-command/index.html", "sha256": "5A146ED99A3053E183A94869D0D946529A1D0AF058744CCF0021CEF56325150C" },
+    { "path": "server/scripts/verifyXCommandBridge.js", "sha256": "D09CA38077963A8F09658C8E04A0F5B1AC2945B59761F6FF9796BF0F94B51468" },
+    { "path": "server/scripts/verifyXCommandLocalUi.js", "sha256": "8D162E67D2E402249B2BCC4720270132CC9657908717ED98325D1DC3391ED856" },
+    { "path": "server/scripts/verifyXCommandUniverse.js", "sha256": "82A653ABC1CDD9F61889A92074EA0B336EDB693E0EA26AF245489CE31FB80940" },
+    { "path": "server/src/_secondary/xCommand/httpAuth.js", "sha256": "5E8B7958CC4E07DE5CDE857B50031071F7DC9BFE859F4838C41C6FCEEBEE3904" },
+    { "path": "server/src/_secondary/xCommand/server.js", "sha256": "72BFF63FB8A7ED05E73E2BF96CDE7FD051CDFD150BB21125BCEFB959012060DA" },
+    { "path": "server/src/_secondary/xCommand/staticUi.js", "sha256": "7D445476BA1665E8343CA9A440070654631A7F5D8F2CA2F8AF7F7E3A7C6C5194" },
+    { "path": "server/src/services/xCommand/xCommandAuth.js", "sha256": "9C16C561CA783E40ACEDCC5CF139998BCF8FC5DEB5E6C7F2E9DF9BC67935A002" },
+    { "path": "server/src/services/xCommand/xCommandChatCommand.js", "sha256": "C811C9EC89090CF0F2F704E2826F3F4D2394F196C6142FB865429FE35A140E33" },
+    { "path": "server/src/services/xCommand/xCommandIndustrialAdapter.js", "sha256": "54ACBDB45D6CB58F5549D6499A87D28D437A77E14E6287493DAD563720C578E3" },
+    { "path": "server/src/services/xCommand/xCommandRegistry.js", "sha256": "C157102BF42AD575FE564C8D80523F736C5DA586C6F55D33F53F0DF64CFC9A41" },
+    { "path": "server/src/services/xCommand/xCommandUniverseAdapter.js", "sha256": "E9C5BC76E0DCF8882BCB9C3A6B1E723B16113E5240548F67B60079CC30B5D5C9" }
+  ]
+}

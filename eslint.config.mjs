@@ -11,6 +11,7 @@ export default defineConfig([
     ".wrangler/**",
     "dist/**",
     "out/**",
+    "bridge/**",
     "server-reference/**",
     "legacy-server/**",
     "next-env.d.ts",
