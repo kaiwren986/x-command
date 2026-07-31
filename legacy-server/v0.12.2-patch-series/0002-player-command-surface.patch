@@ -1,0 +1,476 @@
+diff --git a/server/scripts/verifyIndustrialHirelingContracts.js b/server/scripts/verifyIndustrialHirelingContracts.js
+index 3b4b72a..a7e064d 100644
+--- a/server/scripts/verifyIndustrialHirelingContracts.js
++++ b/server/scripts/verifyIndustrialHirelingContracts.js
+@@ -18,6 +18,12 @@ const {
+   __dirname,
+   "../src/services/industrialHirelings/industrialHirelingContracts",
+ ));
++const {
++  executeIndustrialHirelingCommand,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingCommand",
++));
+ 
+ function clone(value) {
+   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+@@ -229,6 +235,83 @@ function verifyPersistenceLifecycleAndRoleGates() {
+   assert.equal(repo.mutationCount, mutationsBeforeDisabledRead);
+ }
+ 
++function verifyPlayerCommandSurface() {
++  const repo = createFakeRepository();
++  const service = createContractService({
++    config: makeConfig(),
++    stateStore: createStateStore({ repo }),
++  });
++  const nowMs = 1_910_000_000_000;
++  const dockedSession = {
++    characterID: 777,
++    stationid: 60003760,
++  };
++  const hired = executeIndustrialHirelingCommand(
++    dockedSession,
++    "hire miner",
++    { contractService: service, nowMs },
++  );
++  assert.equal(hired.success, true);
++  assert.match(hired.message, /#1 miner contract created/);
++
++  const status = executeIndustrialHirelingCommand(
++    dockedSession,
++    "status",
++    { contractService: service, nowMs },
++  );
++  assert.equal(status.success, true);
++  assert.match(status.message, /#1 miner active/);
++
++  const inSpaceSession = {
++    characterID: 777,
++    _space: {
++      systemID: 30000142,
++      shipID: 1_400_000_077,
++    },
++  };
++  const ordered = executeIndustrialHirelingCommand(
++    inSpaceSession,
++    "order 1 mine",
++    { contractService: service, nowMs: nowMs + 1 },
++  );
++  assert.equal(ordered.success, true);
++  assert.match(ordered.message, /accepted order: support mining/);
++
++  const invalidDestination = executeIndustrialHirelingCommand(
++    inSpaceSession,
++    "destination 1 current",
++    { contractService: service, nowMs: nowMs + 2 },
++  );
++  assert.equal(invalidDestination.success, false);
++  assert.match(invalidDestination.message, /requires you to be docked/);
++
++  const destination = executeIndustrialHirelingCommand(
++    dockedSession,
++    "destination 1 current",
++    { contractService: service, nowMs: nowMs + 3 },
++  );
++  assert.equal(destination.success, true);
++  assert.match(destination.message, /60003760/);
++
++  assert.equal(executeIndustrialHirelingCommand(
++    inSpaceSession,
++    "pause 1",
++    { contractService: service, nowMs: nowMs + 4 },
++  ).success, true);
++  assert.equal(executeIndustrialHirelingCommand(
++    inSpaceSession,
++    "resume 1",
++    { contractService: service, nowMs: nowMs + 5 },
++  ).success, true);
++  assert.equal(executeIndustrialHirelingCommand(
++    inSpaceSession,
++    "dismiss 1",
++    { contractService: service, nowMs: nowMs + 6 },
++  ).success, true);
++  assert.equal(service.listForCharacter(777).data.contracts.length, 0);
++}
++
+ verifyDisabledModeDoesNoWork();
+ verifyPersistenceLifecycleAndRoleGates();
++verifyPlayerCommandSurface();
+ console.log("Industrial hireling contract verification passed.");
+diff --git a/server/src/services/chat/chatCommands.js b/server/src/services/chat/chatCommands.js
+index c43eee1..ee915f6 100644
+--- a/server/src/services/chat/chatCommands.js
++++ b/server/src/services/chat/chatCommands.js
+@@ -266,6 +266,12 @@ const {
+   handleMiningStateStatusCommand: executeMiningStateStatusCommand,
+   handleMiningStateResetCommand: executeMiningStateResetCommand,
+ } = require(path.join(__dirname, "../mining/miningCommandService"));
++const {
++  executeIndustrialHirelingCommand,
++} = require(path.join(
++  __dirname,
++  "../industrialHirelings/industrialHirelingCommand",
++));
+ const {
+   handleOrcaCommand: executeOrcaCommand,
+   handleProbeCommand: executeProbeCommand,
+@@ -354,6 +360,8 @@ const AVAILABLE_SLASH_COMMANDS = [
+   "hangar",
+   "dmg",
+   "heal",
++  "hireling",
++  "hirelings",
+   "help",
+   "item",
+   "iteminfo",
+@@ -512,6 +520,7 @@ const COMMANDS_HELP_TEXT = [
+   "/traffic [status|depart|reset]",
+   "/population [status|depart|reset|conflicts|battle|rescue]",
+   "/economy [status|jobs|stations|orders|industry]",
++  "/hireling [status|hire|order|destination|pause|resume|dismiss]",
+   "/event [status|list|telemetry|definitions|spawn|advance|despawn] (GM/content/programmer)",
+   "/miningreset",
+   "/miningstatus",
+@@ -10755,6 +10764,11 @@ function executeChatCommand(session, rawMessage, chatHub, options = {}) {
+     return handledResult(chatHub, session, options, getLocationSummary(session));
+   }
+ 
++  if (command === "hireling" || command === "hirelings") {
++    const result = executeIndustrialHirelingCommand(session, argumentText);
++    return handledResult(chatHub, session, options, result.message);
++  }
++
+   if (command === "dock") {
+     return handleHomeDock(session, chatHub, options);
+   }
+diff --git a/server/src/services/industrialHirelings/industrialHirelingCommand.js b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+new file mode 100644
+index 0000000..e0a9d47
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+@@ -0,0 +1,270 @@
++"use strict";
++
++const path = require("path");
++const {
++  getDockedLocationID,
++  isDockedSession,
++} = require(path.join(__dirname, "../structure/structureLocation"));
++const {
++  ORDER,
++  ROLE,
++  getDefaultContractService,
++} = require("./industrialHirelingContracts");
++
++const HELP_TEXT = [
++  "Industrial hirelings:",
++  "/hireling status",
++  "/hireling hire <miner|hauler> (while docked)",
++  "/hireling order <contract> <mine|haul|standby|home|withdraw>",
++  "/hireling destination <contract> <home|current|stationID>",
++  "/hireling pause <contract>",
++  "/hireling resume <contract>",
++  "/hireling dismiss <contract>",
++].join(" ");
++
++const ORDER_ALIASES = Object.freeze({
++  mine: ORDER.SUPPORT_MINING,
++  mining: ORDER.SUPPORT_MINING,
++  support: ORDER.SUPPORT_MINING,
++  haul: ORDER.HAUL_OPERATION,
++  hauling: ORDER.HAUL_OPERATION,
++  collect: ORDER.HAUL_OPERATION,
++  standby: ORDER.STANDBY,
++  wait: ORDER.STANDBY,
++  home: ORDER.RETURN_HOME,
++  return: ORDER.RETURN_HOME,
++  withdraw: ORDER.EMERGENCY_WITHDRAW,
++  emergency: ORDER.EMERGENCY_WITHDRAW,
++});
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function formatContractRef(contract) {
++  const serial = toPositiveInt(contract && contract.serial, 0);
++  return serial > 0 ? `#${serial}` : String(contract && contract.contractID || "unknown");
++}
++
++function formatOrder(value) {
++  return String(value || ORDER.STANDBY).replace(/_/g, " ");
++}
++
++function formatRemainingHours(expiresAtMs, nowMs = Date.now()) {
++  const remainingMs = Math.max(0, Number(expiresAtMs) - Number(nowMs));
++  if (!Number.isFinite(remainingMs)) return "unknown";
++  if (remainingMs <= 60 * 60 * 1000) {
++    return `${Math.max(1, Math.ceil(remainingMs / (60 * 1000)))}m`;
++  }
++  return `${Math.ceil(remainingMs / (60 * 60 * 1000))}h`;
++}
++
++function formatContract(contract, nowMs = Date.now()) {
++  return [
++    formatContractRef(contract),
++    String(contract && contract.role || "unknown"),
++    String(contract && contract.state || "unknown"),
++    `order=${formatOrder(contract && contract.order)}`,
++    `home=${toPositiveInt(contract && contract.homeStationID, 0) || "unset"}`,
++    `destination=${toPositiveInt(contract && contract.destinationStationID, 0) || "unset"}`,
++    `expires=${formatRemainingHours(contract && contract.expiresAtMs, nowMs)}`,
++  ].join(" ");
++}
++
++function formatError(result) {
++  const code = String(result && result.errorMsg || "UNKNOWN_ERROR");
++  const messages = {
++    INDUSTRIAL_HIRELINGS_DISABLED:
++      "Industrial hirelings are disabled. The server owner must enable livingUniverseEnabled and industrialHirelingsEnabled.",
++    INDUSTRIAL_HIRELING_CONTRACT_LIMIT_REACHED:
++      "You already have the maximum number of active industrial hireling contracts.",
++    INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND:
++      "That hireling contract was not found or does not belong to you.",
++    INDUSTRIAL_HIRELING_CONTRACT_NOT_ACTIVE:
++      "That hireling contract is not active.",
++    INDUSTRIAL_HIRELING_ORDER_NOT_SUPPORTED_FOR_ROLE:
++      "That order is not supported by this hireling's role.",
++    INDUSTRIAL_HIRELING_DESTINATION_REQUIRED:
++      "A valid station destination is required.",
++  };
++  return messages[code] || `Industrial hireling request failed: ${code}.`;
++}
++
++function resolveContract(service, ownerCharacterID, selector) {
++  const listed = service.listForCharacter(ownerCharacterID);
++  if (!listed || listed.success !== true) {
++    return { success: false, result: listed };
++  }
++  const contracts = Array.isArray(listed.data && listed.data.contracts)
++    ? listed.data.contracts
++    : [];
++  const normalizedSelector = String(selector || "").trim().toLowerCase();
++  const numericSelector = toPositiveInt(normalizedSelector.replace(/^#/, ""), 0);
++  const matches = contracts.filter((contract) => (
++    String(contract.contractID || "").toLowerCase() === normalizedSelector ||
++    (numericSelector > 0 && toPositiveInt(contract.serial, 0) === numericSelector) ||
++    String(contract.contractID || "").toLowerCase().endsWith(normalizedSelector)
++  ));
++  return matches.length === 1
++    ? { success: true, contract: matches[0] }
++    : { success: false, ambiguous: matches.length > 1 };
++}
++
++function resolveSessionSystemID(session) {
++  return toPositiveInt(session && session._space && session._space.systemID, 0);
++}
++
++function resolveSessionShipID(session) {
++  return toPositiveInt(session && session._space && session._space.shipID, 0);
++}
++
++function executeIndustrialHirelingCommand(session, argumentText = "", options = {}) {
++  const service = options.contractService || getDefaultContractService();
++  const ownerCharacterID = toPositiveInt(session && session.characterID, 0);
++  if (!ownerCharacterID) {
++    return { success: false, message: "Select a character before using /hireling." };
++  }
++  const tokens = String(argumentText || "").trim().split(/\s+/).filter(Boolean);
++  const subcommand = String(tokens.shift() || "status").toLowerCase();
++
++  if (["help", "?"].includes(subcommand)) {
++    return { success: true, message: HELP_TEXT };
++  }
++
++  if (["status", "list"].includes(subcommand)) {
++    const result = service.listForCharacter(ownerCharacterID);
++    if (!result || result.success !== true) {
++      return { success: false, message: formatError(result) };
++    }
++    if (!result.data.enabled) {
++      return {
++        success: true,
++        message:
++          "Industrial hirelings are disabled. Contracts are frozen and preserved; no ships or cargo are being advanced.",
++      };
++    }
++    const contracts = result.data.contracts || [];
++    return {
++      success: true,
++      message: contracts.length > 0
++        ? `Industrial hirelings (${contracts.length}): ${contracts.map((contract) => formatContract(contract, options.nowMs)).join("; ")}`
++        : "You have no industrial hireling contracts. Dock and use /hireling hire miner or /hireling hire hauler.",
++    };
++  }
++
++  if (subcommand === "hire") {
++    const role = String(tokens[0] || "").toLowerCase();
++    if (![ROLE.MINER, ROLE.HAULER].includes(role)) {
++      return { success: false, message: "Usage: /hireling hire <miner|hauler>" };
++    }
++    if (!isDockedSession(session)) {
++      return { success: false, message: "Dock before hiring an industrial pilot so the contract has a home station." };
++    }
++    const result = service.hire({
++      ownerCharacterID,
++      role,
++      homeStationID: getDockedLocationID(session),
++    }, options.nowMs);
++    return result && result.success === true
++      ? {
++          success: true,
++          message:
++            `${formatContractRef(result.data)} ${role} contract created at home ${result.data.homeStationID}. ` +
++            `Use /hireling order ${result.data.serial} ${role === ROLE.MINER ? "mine" : "haul"} when ready.`,
++        }
++      : { success: false, message: formatError(result) };
++  }
++
++  if (["order", "pause", "resume", "dismiss", "destination"].includes(subcommand)) {
++    const selector = tokens.shift();
++    if (!selector) {
++      return { success: false, message: `A contract number is required. ${HELP_TEXT}` };
++    }
++    const resolved = resolveContract(service, ownerCharacterID, selector);
++    if (!resolved.success) {
++      return {
++        success: false,
++        message: resolved.ambiguous
++          ? "That contract selector matches more than one hireling. Use its full contract ID."
++          : "That hireling contract was not found.",
++      };
++    }
++    const contractID = resolved.contract.contractID;
++
++    if (subcommand === "order") {
++      const orderAlias = String(tokens.shift() || "").toLowerCase();
++      const order = ORDER_ALIASES[orderAlias] || null;
++      if (!order) {
++        return {
++          success: false,
++          message: "Usage: /hireling order <contract> <mine|haul|standby|home|withdraw>",
++        };
++      }
++      const result = service.issueOrder({
++        ownerCharacterID,
++        contractID,
++        order,
++        assignedSystemID: resolveSessionSystemID(session),
++        assignedTargetID: resolveSessionShipID(session),
++      }, options.nowMs);
++      return result && result.success === true
++        ? {
++            success: true,
++            message: `${formatContractRef(result.data)} accepted order: ${formatOrder(result.data.order)}.`,
++          }
++        : { success: false, message: formatError(result) };
++    }
++
++    if (subcommand === "destination") {
++      const destinationToken = String(tokens.shift() || "").toLowerCase();
++      const destinationStationID = destinationToken === "home"
++        ? toPositiveInt(resolved.contract.homeStationID, 0)
++        : destinationToken === "current"
++          ? getDockedLocationID(session)
++          : toPositiveInt(destinationToken, 0);
++      if (!destinationStationID) {
++        return {
++          success: false,
++          message: "Usage: /hireling destination <contract> <home|current|stationID>. 'current' requires you to be docked.",
++        };
++      }
++      const result = service.setDestination({
++        ownerCharacterID,
++        contractID,
++        destinationStationID,
++      }, options.nowMs);
++      return result && result.success === true
++        ? {
++            success: true,
++            message: `${formatContractRef(result.data)} delivery destination set to ${destinationStationID}.`,
++          }
++        : { success: false, message: formatError(result) };
++    }
++
++    const method = subcommand === "pause"
++      ? service.pause
++      : subcommand === "resume"
++        ? service.resume
++        : service.dismiss;
++    const result = method({ ownerCharacterID, contractID }, options.nowMs);
++    return result && result.success === true
++      ? {
++          success: true,
++          message: subcommand === "dismiss"
++            ? `${formatContractRef(resolved.contract)} dismissed. The contract is archived after safe stand-down.`
++            : `${formatContractRef(result.data)} is now ${result.data.state}.`,
++        }
++      : { success: false, message: formatError(result) };
++  }
++
++  return { success: false, message: HELP_TEXT };
++}
++
++module.exports = {
++  HELP_TEXT,
++  ORDER_ALIASES,
++  executeIndustrialHirelingCommand,
++  formatContract,
++  resolveContract,
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingContracts.js b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+index 7af577b..fc14b2b 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingContracts.js
++++ b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+@@ -314,6 +314,40 @@ function createContractService(options = {}) {
+     return store.archiveContract(dismissed, "dismissed", nowMs);
+   }
+ 
++  function setDestination(input = {}, nowMs = Date.now()) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return featureDisabledResult();
++    }
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const destinationStationID = toPositiveInt(input.destinationStationID, 0);
++    if (!ownerCharacterID || !contractID || !destinationStationID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_DESTINATION_REQUIRED" };
++    }
++    const store = getStateStore();
++    const current = store.getContract(contractID);
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const featureState = getFeatureState(current.role);
++    if (!featureState.enabled) {
++      return featureDisabledResult(current.role);
++    }
++    const next = {
++      ...current,
++      destinationStationID,
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
+   function reconcileExpired(nowMs = Date.now()) {
+     if (
+       config.livingUniverseEnabled !== true ||
+@@ -353,6 +387,7 @@ function createContractService(options = {}) {
+     pause,
+     reconcileExpired,
+     resume,
++    setDestination,
+   });
+ }
+ 

@@ -1,0 +1,947 @@
+diff --git a/server/package.json b/server/package.json
+index d2e40ca..ffe151d 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -33,6 +33,7 @@
+     "verify:virtual-mining-transactions": "node scripts/verifyVirtualMiningTransactions.js",
+     "verify:live-event-operator": "node scripts/verifyLiveEventOperator.js",
+     "verify:industrial-mining-event": "node scripts/verifyIndustrialMiningEventHandler.js",
++    "verify:industrial-hirelings": "node scripts/verifyIndustrialHirelingContracts.js",
+     "verify:living-mining-economy": "node scripts/verifyLivingMiningEconomy.js",
+     "verify:living-industry-economy": "node scripts/verifyLivingIndustryEconomy.js",
+     "verify:living-industrial-workforce": "node scripts/verifyLivingIndustrialWorkforce.js",
+diff --git a/server/scripts/verifyIndustrialHirelingContracts.js b/server/scripts/verifyIndustrialHirelingContracts.js
+new file mode 100644
+index 0000000..3b4b72a
+--- /dev/null
++++ b/server/scripts/verifyIndustrialHirelingContracts.js
+@@ -0,0 +1,234 @@
++"use strict";
++
++const assert = require("node:assert/strict");
++const path = require("path");
++
++const {
++  createStateStore,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingState",
++));
++const {
++  CONTRACT_STATE,
++  ORDER,
++  ROLE,
++  createContractService,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingContracts",
++));
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function createFakeRepository() {
++  const root = {};
++  let readCount = 0;
++  let mutationCount = 0;
++
++  function segments(pathArg) {
++    return String(pathArg || "")
++      .split("/")
++      .map((part) => part.trim())
++      .filter(Boolean);
++  }
++
++  function read(_table, pathArg) {
++    readCount += 1;
++    const parts = segments(pathArg);
++    let current = root;
++    for (const part of parts) {
++      if (!current || typeof current !== "object" || !(part in current)) {
++        return { success: false, errorMsg: "ENTRY_NOT_FOUND" };
++      }
++      current = current[part];
++    }
++    return { success: true, data: clone(current) };
++  }
++
++  function write(_table, pathArg, value) {
++    mutationCount += 1;
++    const parts = segments(pathArg);
++    if (parts.length === 0) {
++      for (const key of Object.keys(root)) delete root[key];
++      Object.assign(root, clone(value));
++      return { success: true };
++    }
++    let current = root;
++    for (const part of parts.slice(0, -1)) {
++      if (!current[part] || typeof current[part] !== "object") {
++        current[part] = {};
++      }
++      current = current[part];
++    }
++    current[parts[parts.length - 1]] = clone(value);
++    return { success: true };
++  }
++
++  function remove(_table, pathArg) {
++    mutationCount += 1;
++    const parts = segments(pathArg);
++    let current = root;
++    for (const part of parts.slice(0, -1)) {
++      if (!current || typeof current !== "object" || !(part in current)) {
++        return { success: false, errorMsg: "ENTRY_NOT_FOUND" };
++      }
++      current = current[part];
++    }
++    const finalKey = parts[parts.length - 1];
++    if (!current || !(finalKey in current)) {
++      return { success: false, errorMsg: "ENTRY_NOT_FOUND" };
++    }
++    delete current[finalKey];
++    return { success: true };
++  }
++
++  return {
++    read,
++    write,
++    remove,
++    snapshot: () => clone(root),
++    get readCount() { return readCount; },
++    get mutationCount() { return mutationCount; },
++  };
++}
++
++function makeConfig(overrides = {}) {
++  return {
++    livingUniverseEnabled: true,
++    industrialHirelingsEnabled: true,
++    industrialHirelingsMiningEnabled: true,
++    industrialHirelingsHaulingEnabled: true,
++    industrialHirelingsMaxActivePerCharacter: 2,
++    industrialHirelingsDefaultContractHours: 24,
++    ...overrides,
++  };
++}
++
++function verifyDisabledModeDoesNoWork() {
++  const noTouchStore = new Proxy({}, {
++    get() {
++      throw new Error("disabled mode touched persistent state");
++    },
++  });
++  const service = createContractService({
++    config: makeConfig({ industrialHirelingsEnabled: false }),
++    stateStore: noTouchStore,
++  });
++  assert.equal(service.hire({ ownerCharacterID: 9001, role: ROLE.MINER }).success, false);
++  const status = service.listForCharacter(9001);
++  assert.equal(status.success, true);
++  assert.equal(status.data.enabled, false);
++  assert.deepEqual(status.data.contracts, []);
++  assert.equal(service.reconcileExpired().data.expiredCount, 0);
++}
++
++function verifyPersistenceLifecycleAndRoleGates() {
++  const repo = createFakeRepository();
++  const firstStore = createStateStore({ repo });
++  const firstService = createContractService({
++    config: makeConfig(),
++    stateStore: firstStore,
++  });
++  const nowMs = 1_900_000_000_000;
++  const miner = firstService.hire({
++    ownerCharacterID: 9001,
++    role: ROLE.MINER,
++    homeStationID: 60003760,
++  }, nowMs);
++  const hauler = firstService.hire({
++    ownerCharacterID: 9001,
++    role: ROLE.HAULER,
++    homeStationID: 60003760,
++  }, nowMs + 1);
++  assert.equal(miner.success, true);
++  assert.equal(hauler.success, true);
++  assert.equal(miner.data.contractID, "industrial-hireling-00000001");
++  assert.equal(hauler.data.contractID, "industrial-hireling-00000002");
++  assert.equal(hauler.data.cargoPolicy, "employer_owned_jetcans_only");
++  assert.equal(firstService.hire({ ownerCharacterID: 9001, role: ROLE.MINER }, nowMs + 2).errorMsg,
++    "INDUSTRIAL_HIRELING_CONTRACT_LIMIT_REACHED");
++
++  // A new service/store pair over the same repository simulates a process restart.
++  const secondStore = createStateStore({ repo });
++  const secondService = createContractService({
++    config: makeConfig(),
++    stateStore: secondStore,
++  });
++  assert.equal(secondService.listForCharacter(9001).data.contracts.length, 2);
++
++  const minerOrder = secondService.issueOrder({
++    ownerCharacterID: 9001,
++    contractID: miner.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 30000142,
++    assignedTargetID: 1_400_000_001,
++  }, nowMs + 10);
++  assert.equal(minerOrder.success, true);
++  assert.equal(minerOrder.data.revision, 2);
++  assert.equal(minerOrder.data.assignedSystemID, 30000142);
++
++  const invalidHaulerOrder = secondService.issueOrder({
++    ownerCharacterID: 9001,
++    contractID: hauler.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++  });
++  assert.equal(invalidHaulerOrder.errorMsg,
++    "INDUSTRIAL_HIRELING_ORDER_NOT_SUPPORTED_FOR_ROLE");
++
++  const miningDisabledService = createContractService({
++    config: makeConfig({ industrialHirelingsMiningEnabled: false }),
++    stateStore: secondStore,
++  });
++  assert.equal(miningDisabledService.issueOrder({
++    ownerCharacterID: 9001,
++    contractID: miner.data.contractID,
++    order: ORDER.STANDBY,
++  }).errorMsg, "INDUSTRIAL_HIRELINGS_DISABLED");
++  assert.equal(miningDisabledService.issueOrder({
++    ownerCharacterID: 9001,
++    contractID: hauler.data.contractID,
++    order: ORDER.HAUL_OPERATION,
++    destinationStationID: 60003760,
++  }).success, true);
++
++  const paused = secondService.pause({
++    ownerCharacterID: 9001,
++    contractID: miner.data.contractID,
++  }, nowMs + 20);
++  assert.equal(paused.data.state, CONTRACT_STATE.PAUSED);
++  const resumed = secondService.resume({
++    ownerCharacterID: 9001,
++    contractID: miner.data.contractID,
++  }, nowMs + 30);
++  assert.equal(resumed.data.state, CONTRACT_STATE.ACTIVE);
++
++  const dismissed = secondService.dismiss({
++    ownerCharacterID: 9001,
++    contractID: hauler.data.contractID,
++  }, nowMs + 40);
++  assert.equal(dismissed.success, true);
++  assert.equal(dismissed.data.state, CONTRACT_STATE.DISMISSED);
++  assert.equal(secondStore.listContracts({ ownerCharacterID: 9001 }).length, 1);
++  assert.equal(secondStore.listArchivedContracts({ ownerCharacterID: 9001 }).length, 1);
++
++  const expiry = secondService.reconcileExpired(nowMs + (25 * 60 * 60 * 1000));
++  assert.equal(expiry.data.expiredCount, 1);
++  assert.equal(secondStore.listContracts({ ownerCharacterID: 9001 }).length, 0);
++  assert.equal(secondStore.listArchivedContracts({ ownerCharacterID: 9001 }).length, 2);
++
++  const mutationsBeforeDisabledRead = repo.mutationCount;
++  const disabledService = createContractService({
++    config: makeConfig({ industrialHirelingsEnabled: false }),
++    stateStore: secondStore,
++  });
++  disabledService.listForCharacter(9001);
++  disabledService.reconcileExpired(nowMs + (48 * 60 * 60 * 1000));
++  assert.equal(repo.mutationCount, mutationsBeforeDisabledRead);
++}
++
++verifyDisabledModeDoesNoWork();
++verifyPersistenceLifecycleAndRoleGates();
++console.log("Industrial hireling contract verification passed.");
+diff --git a/server/src/config/index.js b/server/src/config/index.js
+index bcfad10..9e05ac1 100644
+--- a/server/src/config/index.js
++++ b/server/src/config/index.js
+@@ -2498,6 +2498,57 @@ const CONFIG_ENTRY_DEFINITIONS = [
+     ],
+     validValues: "true or false.",
+   },
++  {
++    key: "industrialHirelingsEnabled",
++    defaultValue: false,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_ENABLED",
++    envType: "boolean",
++    description: [
++      "Master switch for player-owned industrial hireling contracts inside the Living Universe. livingUniverseEnabled must also be on.",
++      "When disabled, no hireling state is initialized, no contracts are advanced, and no hireling ships are materialized. Existing contracts remain preserved for a later re-enable.",
++    ],
++    validValues: "true or false.",
++  },
++  {
++    key: "industrialHirelingsMiningEnabled",
++    defaultValue: true,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_MINING_ENABLED",
++    envType: "boolean",
++    description:
++      "Enables miner contracts and Support Mining Operation orders while the industrial-hireling master switch is on.",
++    validValues: "true or false.",
++  },
++  {
++    key: "industrialHirelingsHaulingEnabled",
++    defaultValue: true,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_HAULING_ENABLED",
++    envType: "boolean",
++    description:
++      "Enables hauler contracts and Haul This Operation orders while the industrial-hireling master switch is on.",
++    validValues: "true or false.",
++  },
++  {
++    key: "industrialHirelingsMaxActivePerCharacter",
++    defaultValue: 2,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_MAX_ACTIVE_PER_CHARACTER",
++    envType: "number",
++    minValue: 1,
++    maxValue: 8,
++    description:
++      "Maximum simultaneous active or paused industrial hireling contracts owned by one character.",
++    validValues: "Integer from 1 through 8.",
++  },
++  {
++    key: "industrialHirelingsDefaultContractHours",
++    defaultValue: 24,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_DEFAULT_CONTRACT_HOURS",
++    envType: "number",
++    minValue: 1,
++    maxValue: 720,
++    description:
++      "Real-time duration of a newly created industrial hireling contract before renewal is required.",
++    validValues: "Integer hours from 1 through 720.",
++  },
+   {
+     key: "liveEventsEnabled",
+     defaultValue: false,
+diff --git a/server/src/gameStore/index.js b/server/src/gameStore/index.js
+index 3e31c15..03bcdef 100644
+--- a/server/src/gameStore/index.js
++++ b/server/src/gameStore/index.js
+@@ -166,6 +166,7 @@ const FLUSH_DELAY_MS = 2000; // debounce: flush 2s after last write
+ const RECOVERABLE_EMPTY_TABLES = new Set([
+   "npcRuntimeState",
+   "liveEventRuntime",
++  "industrialHirelingContracts",
+   "npcControlState",
+   "npcEntities",
+   "npcModules",
+@@ -294,6 +295,7 @@ const SQLITE_TABLES = new Set([
+   "chatStaticContracts",
+   "chatBacklog",
+   "contractRuntime",
++  "industrialHirelingContracts",
+   "liveEventRuntime",
+ ]);
+ const SQLITE_DB_PATH = path.resolve(DATA_DIR, "..", "gamestore.sqlite");
+diff --git a/server/src/gameStore/sqliteStore.js b/server/src/gameStore/sqliteStore.js
+index 2037cb9..b2d17f6 100644
+--- a/server/src/gameStore/sqliteStore.js
++++ b/server/src/gameStore/sqliteStore.js
+@@ -53,6 +53,7 @@ function assertSafeTableName(table) {
+ const ROW_GROUPS = {
+   notifications: ["boxes"],
+   miningRuntimeState: ["systems"],
++  industrialHirelingContracts: ["contracts", "archive"],
+   liveEventRuntime: ["events", "transactions", "archive"],
+   wormholeRuntimeState: ["pairsByID", "staticSlotsByKey", "polarizationByCharacter"],
+   alliances: ["records"],
+diff --git a/server/src/gameStore/tableOwnership.js b/server/src/gameStore/tableOwnership.js
+index f1bd60e..3fefdf1 100644
+--- a/server/src/gameStore/tableOwnership.js
++++ b/server/src/gameStore/tableOwnership.js
+@@ -140,6 +140,12 @@ define(["calendarEvents", "calendarResponses"], {
+ define(["contractRuntime"], {
+   tier: TIERS.RUNTIME, domain: "service:contracts", confidence: CONFIDENCE.SCANNER,
+ });
++define(["industrialHirelingContracts"], {
++  tier: TIERS.RUNTIME,
++  domain: "service:industrialHirelings",
++  confidence: CONFIDENCE.SCANNER,
++  note: "Persistent player-to-NPC industrial employment contracts, orders, and bounded history.",
++});
+ define(["corporationBills"], {
+   tier: TIERS.RUNTIME, domain: "service:account", confidence: CONFIDENCE.SCANNER,
+ });
+diff --git a/server/src/services/industrialHirelings/industrialHirelingContracts.js b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+new file mode 100644
+index 0000000..7af577b
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+@@ -0,0 +1,377 @@
++"use strict";
++
++const path = require("path");
++
++const ROLE = Object.freeze({
++  MINER: "miner",
++  HAULER: "hauler",
++});
++
++const CONTRACT_STATE = Object.freeze({
++  ACTIVE: "active",
++  PAUSED: "paused",
++  DISMISSED: "dismissed",
++  EXPIRED: "expired",
++  LOST: "lost",
++});
++
++const ORDER = Object.freeze({
++  STANDBY: "standby",
++  SUPPORT_MINING: "support_mining",
++  HAUL_OPERATION: "haul_operation",
++  RETURN_HOME: "return_home",
++  EMERGENCY_WITHDRAW: "emergency_withdraw",
++});
++
++const ACTIVE_STATES = Object.freeze([
++  CONTRACT_STATE.ACTIVE,
++  CONTRACT_STATE.PAUSED,
++]);
++
++const ORDERS_BY_ROLE = Object.freeze({
++  [ROLE.MINER]: new Set([
++    ORDER.STANDBY,
++    ORDER.SUPPORT_MINING,
++    ORDER.RETURN_HOME,
++    ORDER.EMERGENCY_WITHDRAW,
++  ]),
++  [ROLE.HAULER]: new Set([
++    ORDER.STANDBY,
++    ORDER.HAUL_OPERATION,
++    ORDER.RETURN_HOME,
++    ORDER.EMERGENCY_WITHDRAW,
++  ]),
++});
++
++function getDefaultConfig() {
++  return require(path.join(__dirname, "../../config"));
++}
++
++function getDefaultStateStore() {
++  return require("./industrialHirelingState").getDefaultStateStore();
++}
++
++function cloneValue(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function normalizeRole(value) {
++  const normalized = String(value || "").trim().toLowerCase();
++  return Object.values(ROLE).includes(normalized) ? normalized : null;
++}
++
++function normalizeOrder(value) {
++  const normalized = String(value || "").trim().toLowerCase();
++  return Object.values(ORDER).includes(normalized) ? normalized : null;
++}
++
++function createContractService(options = {}) {
++  const config = options.config || getDefaultConfig();
++  let stateStore = options.stateStore || null;
++
++  function getStateStore() {
++    if (!stateStore) {
++      stateStore = getDefaultStateStore();
++    }
++    return stateStore;
++  }
++
++  function getFeatureState(roleArg = null) {
++    const role = roleArg == null ? null : normalizeRole(roleArg);
++    const livingUniverseEnabled = config.livingUniverseEnabled === true;
++    const masterEnabled = config.industrialHirelingsEnabled === true;
++    const roleEnabled = role === ROLE.MINER
++      ? config.industrialHirelingsMiningEnabled === true
++      : role === ROLE.HAULER
++        ? config.industrialHirelingsHaulingEnabled === true
++        : true;
++    return {
++      enabled: livingUniverseEnabled && masterEnabled && roleEnabled,
++      livingUniverseEnabled,
++      masterEnabled,
++      role,
++      roleEnabled,
++    };
++  }
++
++  function featureDisabledResult(roleArg = null) {
++    return {
++      success: false,
++      errorMsg: "INDUSTRIAL_HIRELINGS_DISABLED",
++      data: getFeatureState(roleArg),
++    };
++  }
++
++  function hire(input = {}, nowMs = Date.now()) {
++    const role = normalizeRole(input.role);
++    const featureState = getFeatureState(role);
++    if (!featureState.enabled) {
++      return featureDisabledResult(role);
++    }
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    if (!ownerCharacterID || !role) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_INVALID_HIRE_REQUEST" };
++    }
++
++    const store = getStateStore();
++    const activeContracts = store.listContracts({
++      ownerCharacterID,
++      states: ACTIVE_STATES,
++    });
++    const maxActive = Math.max(
++      1,
++      toPositiveInt(config.industrialHirelingsMaxActivePerCharacter, 2),
++    );
++    if (activeContracts.length >= maxActive) {
++      return {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_LIMIT_REACHED",
++        data: { activeCount: activeContracts.length, maxActive },
++      };
++    }
++
++    const allocated = store.allocateContractID(nowMs);
++    if (!allocated || allocated.success !== true) {
++      return allocated;
++    }
++    const contractHours = Math.max(
++      1,
++      toPositiveInt(config.industrialHirelingsDefaultContractHours, 24),
++    );
++    const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    const contract = {
++      schemaVersion: 1,
++      contractID: allocated.data.contractID,
++      serial: allocated.data.serial,
++      ownerCharacterID,
++      role,
++      state: CONTRACT_STATE.ACTIVE,
++      order: ORDER.STANDBY,
++      homeStationID: toPositiveInt(input.homeStationID, 0),
++      assignedSystemID: 0,
++      assignedTargetID: 0,
++      destinationStationID: toPositiveInt(input.homeStationID, 0),
++      runtimeFleetID: 0,
++      runtimeEntityIDs: [],
++      pilotIdentityID: 0,
++      shipIdentityID: 0,
++      cargoPolicy: role === ROLE.HAULER ? "employer_owned_jetcans_only" : null,
++      createdAtMs: normalizedNowMs,
++      updatedAtMs: normalizedNowMs,
++      expiresAtMs: normalizedNowMs + (contractHours * 60 * 60 * 1000),
++      revision: 1,
++      statistics: {
++        oreMinedM3: 0,
++        cargoHauledM3: 0,
++        tripsCompleted: 0,
++        hullLosses: 0,
++      },
++    };
++    const saved = store.saveContract(contract);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(contract) }
++      : saved;
++  }
++
++  function listForCharacter(ownerCharacterID) {
++    const featureState = getFeatureState();
++    if (!featureState.livingUniverseEnabled || !featureState.masterEnabled) {
++      return {
++        success: true,
++        data: {
++          ...featureState,
++          contracts: [],
++        },
++      };
++    }
++    const normalizedOwnerID = toPositiveInt(ownerCharacterID, 0);
++    if (!normalizedOwnerID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_OWNER_REQUIRED" };
++    }
++    return {
++      success: true,
++      data: {
++        ...featureState,
++        contracts: getStateStore().listContracts({ ownerCharacterID: normalizedOwnerID }),
++      },
++    };
++  }
++
++  function issueOrder(input = {}, nowMs = Date.now()) {
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const order = normalizeOrder(input.order);
++    if (!ownerCharacterID || !contractID || !order) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_INVALID_ORDER" };
++    }
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return featureDisabledResult();
++    }
++    const store = getStateStore();
++    const current = store.getContract(contractID);
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const featureState = getFeatureState(current.role);
++    if (!featureState.enabled) {
++      return featureDisabledResult(current.role);
++    }
++    if (current.state !== CONTRACT_STATE.ACTIVE) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_ACTIVE" };
++    }
++    if (!ORDERS_BY_ROLE[current.role] || !ORDERS_BY_ROLE[current.role].has(order)) {
++      return {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_ORDER_NOT_SUPPORTED_FOR_ROLE",
++      };
++    }
++    const next = {
++      ...current,
++      order,
++      assignedSystemID: toPositiveInt(input.assignedSystemID, 0),
++      assignedTargetID: toPositiveInt(input.assignedTargetID, 0),
++      destinationStationID: toPositiveInt(
++        input.destinationStationID,
++        toPositiveInt(current.destinationStationID, toPositiveInt(current.homeStationID, 0)),
++      ),
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
++  function pause(input = {}, nowMs = Date.now()) {
++    return transitionOwnedContract(input, CONTRACT_STATE.PAUSED, nowMs);
++  }
++
++  function resume(input = {}, nowMs = Date.now()) {
++    return transitionOwnedContract(input, CONTRACT_STATE.ACTIVE, nowMs);
++  }
++
++  function transitionOwnedContract(input, nextState, nowMs) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return featureDisabledResult();
++    }
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const store = getStateStore();
++    const current = contractID ? store.getContract(contractID) : null;
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const next = {
++      ...current,
++      state: nextState,
++      order: ORDER.STANDBY,
++      runtimeFleetID: 0,
++      runtimeEntityIDs: [],
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
++  function dismiss(input = {}, nowMs = Date.now()) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return featureDisabledResult();
++    }
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const store = getStateStore();
++    const current = contractID ? store.getContract(contractID) : null;
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const dismissed = {
++      ...current,
++      state: CONTRACT_STATE.DISMISSED,
++      order: ORDER.RETURN_HOME,
++      runtimeFleetID: 0,
++      runtimeEntityIDs: [],
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    return store.archiveContract(dismissed, "dismissed", nowMs);
++  }
++
++  function reconcileExpired(nowMs = Date.now()) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return { success: true, data: { enabled: false, expiredCount: 0 } };
++    }
++    const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    const store = getStateStore();
++    const due = store.listContracts({ states: ACTIVE_STATES })
++      .filter((contract) => Math.max(0, Number(contract.expiresAtMs) || 0) <= normalizedNowMs);
++    let expiredCount = 0;
++    for (const current of due) {
++      const expired = {
++        ...current,
++        state: CONTRACT_STATE.EXPIRED,
++        order: ORDER.RETURN_HOME,
++        runtimeFleetID: 0,
++        runtimeEntityIDs: [],
++        updatedAtMs: normalizedNowMs,
++        revision: toPositiveInt(current.revision, 1) + 1,
++      };
++      const result = store.archiveContract(expired, "expired", normalizedNowMs);
++      if (result && result.success === true) {
++        expiredCount += 1;
++      }
++    }
++    return { success: true, data: { enabled: true, expiredCount } };
++  }
++
++  return Object.freeze({
++    dismiss,
++    getFeatureState,
++    hire,
++    issueOrder,
++    listForCharacter,
++    pause,
++    reconcileExpired,
++    resume,
++  });
++}
++
++let defaultService = null;
++function getDefaultContractService() {
++  if (!defaultService) {
++    defaultService = createContractService();
++  }
++  return defaultService;
++}
++
++module.exports = {
++  ACTIVE_STATES,
++  CONTRACT_STATE,
++  ORDER,
++  ORDERS_BY_ROLE,
++  ROLE,
++  createContractService,
++  getDefaultContractService,
++  normalizeOrder,
++  normalizeRole,
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingState.js b/server/src/services/industrialHirelings/industrialHirelingState.js
+new file mode 100644
+index 0000000..962444f
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingState.js
+@@ -0,0 +1,195 @@
++"use strict";
++
++const path = require("path");
++const {
++  createTableRepository,
++} = require(path.join(__dirname, "../../gameStore/tableRepository"));
++
++const TABLE_NAME = "industrialHirelingContracts";
++const SCHEMA_VERSION = 1;
++
++function cloneValue(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function buildDefaultMeta(nowMs = Date.now()) {
++  const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || 0));
++  return {
++    schemaVersion: SCHEMA_VERSION,
++    nextContractSerial: 1,
++    createdAtMs: normalizedNowMs,
++    updatedAtMs: normalizedNowMs,
++  };
++}
++
++function createStateStore(options = {}) {
++  const repo = options.repo || createTableRepository("service:industrialHirelings", {
++    strict: true,
++  });
++
++  function readPath(pathArg, fallback = null) {
++    const result = repo.read(TABLE_NAME, pathArg);
++    if (!result || result.success !== true || result.data == null) {
++      return cloneValue(fallback);
++    }
++    return cloneValue(result.data);
++  }
++
++  function writePath(pathArg, value, writeOptions = {}) {
++    return repo.write(TABLE_NAME, pathArg, cloneValue(value), writeOptions);
++  }
++
++  function ensureInitialized(nowMs = Date.now()) {
++    const existing = readPath("/meta", null);
++    if (existing && typeof existing === "object") {
++      return {
++        success: true,
++        data: {
++          ...buildDefaultMeta(nowMs),
++          ...existing,
++          schemaVersion: SCHEMA_VERSION,
++          nextContractSerial: toPositiveInt(existing.nextContractSerial, 1),
++        },
++      };
++    }
++    const meta = buildDefaultMeta(nowMs);
++    const result = writePath("/meta", meta);
++    return result && result.success === true
++      ? { success: true, data: meta }
++      : result;
++  }
++
++  function allocateContractID(nowMs = Date.now()) {
++    const initialized = ensureInitialized(nowMs);
++    if (!initialized || initialized.success !== true) {
++      return initialized || {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_STATE_INIT_FAILED",
++      };
++    }
++    const meta = {
++      ...initialized.data,
++      nextContractSerial: toPositiveInt(initialized.data.nextContractSerial, 1),
++    };
++    const serial = meta.nextContractSerial;
++    meta.nextContractSerial = serial + 1;
++    meta.updatedAtMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    const result = writePath("/meta", meta);
++    if (!result || result.success !== true) {
++      return result || {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_ID_WRITE_FAILED",
++      };
++    }
++    return {
++      success: true,
++      data: {
++        contractID: `industrial-hireling-${String(serial).padStart(8, "0")}`,
++        serial,
++      },
++    };
++  }
++
++  function getContract(contractID) {
++    const normalizedID = String(contractID || "").trim();
++    return normalizedID
++      ? readPath(`/contracts/${normalizedID}`, null)
++      : null;
++  }
++
++  function saveContract(contract, writeOptions = {}) {
++    const contractID = String(contract && contract.contractID || "").trim();
++    if (!contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_ID_REQUIRED" };
++    }
++    return writePath(`/contracts/${contractID}`, contract, writeOptions);
++  }
++
++  function listContracts(optionsArg = {}) {
++    const contracts = readPath("/contracts", {});
++    const ownerCharacterID = toPositiveInt(optionsArg.ownerCharacterID, 0);
++    const states = Array.isArray(optionsArg.states)
++      ? new Set(optionsArg.states.map((value) => String(value || "").trim()).filter(Boolean))
++      : null;
++    return Object.values(contracts && typeof contracts === "object" ? contracts : {})
++      .filter((contract) => contract && typeof contract === "object")
++      .filter((contract) => (
++        !ownerCharacterID ||
++        toPositiveInt(contract.ownerCharacterID, 0) === ownerCharacterID
++      ))
++      .filter((contract) => !states || states.has(String(contract.state || "")))
++      .sort((left, right) => String(left.contractID).localeCompare(String(right.contractID)));
++  }
++
++  function archiveContract(contract, reason = "archived", nowMs = Date.now()) {
++    const contractID = String(contract && contract.contractID || "").trim();
++    if (!contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_ID_REQUIRED" };
++    }
++    const archivedRecord = {
++      ...cloneValue(contract),
++      archiveReason: String(reason || "archived"),
++      archivedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++    };
++    const archiveResult = writePath(`/archive/${contractID}`, archivedRecord);
++    if (!archiveResult || archiveResult.success !== true) {
++      return archiveResult || {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_ARCHIVE_WRITE_FAILED",
++      };
++    }
++    const removeResult = repo.remove(TABLE_NAME, `/contracts/${contractID}`);
++    if (!removeResult || removeResult.success !== true) {
++      return removeResult || {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_ARCHIVE_REMOVE_FAILED",
++      };
++    }
++    return { success: true, data: archivedRecord };
++  }
++
++  function listArchivedContracts(optionsArg = {}) {
++    const archive = readPath("/archive", {});
++    const ownerCharacterID = toPositiveInt(optionsArg.ownerCharacterID, 0);
++    return Object.values(archive && typeof archive === "object" ? archive : {})
++      .filter((contract) => contract && typeof contract === "object")
++      .filter((contract) => (
++        !ownerCharacterID ||
++        toPositiveInt(contract.ownerCharacterID, 0) === ownerCharacterID
++      ))
++      .sort((left, right) => String(left.contractID).localeCompare(String(right.contractID)));
++  }
++
++  return Object.freeze({
++    TABLE_NAME,
++    SCHEMA_VERSION,
++    allocateContractID,
++    archiveContract,
++    ensureInitialized,
++    getContract,
++    listArchivedContracts,
++    listContracts,
++    saveContract,
++  });
++}
++
++let defaultStore = null;
++function getDefaultStateStore() {
++  if (!defaultStore) {
++    defaultStore = createStateStore();
++  }
++  return defaultStore;
++}
++
++module.exports = {
++  TABLE_NAME,
++  SCHEMA_VERSION,
++  buildDefaultMeta,
++  createStateStore,
++  getDefaultStateStore,
++};

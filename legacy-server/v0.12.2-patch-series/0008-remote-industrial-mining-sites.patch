@@ -1,0 +1,3674 @@
+diff --git a/server/package.json b/server/package.json
+index ef94506..3113b7a 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -36,6 +36,7 @@
+     "verify:live-event-operator": "node scripts/verifyLiveEventOperator.js",
+     "verify:industrial-mining-event": "node scripts/verifyIndustrialMiningEventHandler.js",
+     "verify:industrial-hirelings": "node scripts/verifyIndustrialHirelingContracts.js",
++    "verify:industrial-hireling-remote-sites": "node scripts/verifyIndustrialHirelingRemoteSites.js",
+     "verify:x-command": "node scripts/verifyXCommandBridge.js",
+     "verify:living-mining-economy": "node scripts/verifyLivingMiningEconomy.js",
+     "verify:living-industry-economy": "node scripts/verifyLivingIndustryEconomy.js",
+diff --git a/server/scripts/verifyIndustrialHirelingRemoteSites.js b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+new file mode 100644
+index 0000000..daf37e8
+--- /dev/null
++++ b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+@@ -0,0 +1,1561 @@
++"use strict";
++
++// Importing the player command surface starts the production scheduler when the
++// active local config enables hirelings. This verifier supplies its own config
++// and stores, so keep the default hireling and Living Universe schedulers inert
++// and avoid touching live state.
++process.env.EVEJS_INDUSTRIAL_HIRELINGS_ENABLED = "false";
++process.env.EVEJS_LIVING_UNIVERSE_ENABLED = "false";
++
++const assert = require("node:assert/strict");
++const path = require("path");
++
++const {
++  createStateStore,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingState",
++));
++const {
++  ORDER,
++  ROLE,
++  createContractService,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingContracts",
++));
++const {
++  createIndustrialHirelingRuntime,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingRuntime",
++));
++const sceneLifecycle = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingSceneLifecycle",
++));
++const {
++  executeIndustrialHirelingCommand,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingCommand",
++));
++const {
++  createIndustrialMiningSiteCatalog,
++  getDefaultIndustrialMiningSiteCatalog,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingSites",
++));
++const {
++  assignMinerToSite,
++  buildOperationalSystems,
++  performAction,
++  sanitizeContract,
++} = require(path.join(
++  __dirname,
++  "../src/services/xCommand/xCommandIndustrialAdapter",
++));
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function createMemoryRepo() {
++  const root = {};
++  function segments(pathArg) {
++    return String(pathArg || "").split("/").filter(Boolean);
++  }
++  return {
++    read(_table, pathArg) {
++      let current = root;
++      for (const part of segments(pathArg)) {
++        if (!current || typeof current !== "object" || !(part in current)) {
++          return { success: false, errorMsg: "ENTRY_NOT_FOUND" };
++        }
++        current = current[part];
++      }
++      return { success: true, data: clone(current) };
++    },
++    write(_table, pathArg, value) {
++      const parts = segments(pathArg);
++      let current = root;
++      for (const part of parts.slice(0, -1)) {
++        if (!current[part] || typeof current[part] !== "object") current[part] = {};
++        current = current[part];
++      }
++      current[parts[parts.length - 1]] = clone(value);
++      return { success: true };
++    },
++    remove(_table, pathArg) {
++      const parts = segments(pathArg);
++      let current = root;
++      for (const part of parts.slice(0, -1)) current = current && current[part];
++      if (current && typeof current === "object") delete current[parts[parts.length - 1]];
++      return { success: true };
++    },
++  };
++}
++
++function makeConfig(overrides = {}) {
++  return {
++    xCommandIndustrialEnabled: true,
++    livingUniverseEnabled: true,
++    industrialHirelingsEnabled: true,
++    industrialHirelingsRemoteSitesEnabled: true,
++    industrialHirelingsMiningEnabled: true,
++    industrialHirelingsHaulingEnabled: true,
++    industrialHirelingsMaxActivePerCharacter: 4,
++    industrialHirelingsMaxJobsPerPass: 2,
++    industrialHirelingsDefaultContractHours: 24,
++    ...overrides,
++  };
++}
++
++function createFakeCatalog() {
++  const systems = new Map([
++    [101, { solarSystemID: 101, solarSystemName: "Home", security: 0.9, securityClass: "A" }],
++    [102, { solarSystemID: 102, solarSystemName: "Remote", security: 0.4, securityClass: "D" }],
++    [103, { solarSystemID: 103, solarSystemName: "Observer", security: 0.1, securityClass: "F" }],
++  ]);
++  const belts = new Map([
++    [401, { itemID: 401, itemName: "Remote IV - Asteroid Belt 1", solarSystemID: 102 }],
++    [402, { itemID: 402, itemName: "Remote VI - Asteroid Belt 1", solarSystemID: 102 }],
++  ]);
++  const stations = new Map([
++    [601, { stationID: 601, stationName: "Home Station", solarSystemID: 101 }],
++  ]);
++  return createIndustrialMiningSiteCatalog({
++    worldData: {
++      getSolarSystemByID: (id) => systems.get(Number(id)) || null,
++      getAsteroidBeltByID: (id) => belts.get(Number(id)) || null,
++      getAsteroidBeltsForSystem: (id) => [...belts.values()]
++        .filter((belt) => belt.solarSystemID === Number(id)),
++      getStationByID: (id) => stations.get(Number(id)) || null,
++    },
++  });
++}
++
++function createPhysicalBudget() {
++  const reservations = new Map();
++  return {
++    reserve(request) {
++      reservations.set(request.reservationID, request);
++      return { success: true, reservation: request };
++    },
++    release(id) { return reservations.delete(id); },
++    getReservation(id) { return reservations.get(id) || null; },
++  };
++}
++
++function createIdentityService(contractService) {
++  return {
++    markInSpace(contract, _systemID, nowMs) {
++      const saved = contractService.setPersistentIdentity({
++        ownerCharacterID: contract.ownerCharacterID,
++        contractID: contract.contractID,
++        pilotIdentityID: 2_120_004_001,
++        pilotActorID: "remote_site_test_actor",
++        pilotName: "Remote Miner",
++      }, nowMs);
++      return {
++        success: true,
++        data: {
++          contract: saved.data,
++          actorID: "remote_site_test_actor",
++          pilot: { characterID: 2_120_004_001, characterName: "Remote Miner" },
++        },
++      };
++    },
++    markDocked(contract) { return { success: true, data: { contract } }; },
++  };
++}
++
++function verifyCatalogAndPublicSurvey() {
++  const catalog = createFakeCatalog();
++  const validation = catalog.validateSite(401, 102);
++  assert.equal(validation.success, true);
++  assert.equal(validation.data.siteDescription.siteName, "Remote IV - Asteroid Belt 1");
++  assert.equal(catalog.validateSite(401, 101).errorMsg, "INDUSTRIAL_HIRELING_SITE_SYSTEM_MISMATCH");
++  assert.equal(catalog.validateSite(999, 0).errorMsg, "INDUSTRIAL_HIRELING_SITE_NOT_FOUND");
++
++  const systems = catalog.surveySystems([102], {
++    assignedContractIDsBySiteID: { 401: ["industrial-hireling-00000001"] },
++  });
++  assert.deepEqual(systems[0], {
++    systemID: 102,
++    systemName: "Remote",
++    securityStatus: 0.4,
++    securityClass: "D",
++    sites: [
++      {
++        siteID: 401,
++        siteName: "Remote IV - Asteroid Belt 1",
++        siteType: "asteroid_belt",
++        systemID: 102,
++        status: "assigned",
++        availability: "assigned",
++        assignedContractID: "industrial-hireling-00000001",
++        assignedContractIDs: ["industrial-hireling-00000001"],
++      },
++      {
++        siteID: 402,
++        siteName: "Remote VI - Asteroid Belt 1",
++        siteType: "asteroid_belt",
++        systemID: 102,
++        status: "available",
++        availability: "available",
++        assignedContractID: null,
++        assignedContractIDs: [],
++      },
++    ],
++  });
++  assert.equal(Object.prototype.hasOwnProperty.call(systems[0].sites[0], "position"), false);
++
++  const uitra = getDefaultIndustrialMiningSiteCatalog().surveySystems([30030141]);
++  assert.equal(uitra[0].systemName, "Uitra");
++  assert.ok(uitra[0].sites.some((site) => site.siteName === "Uitra I - Asteroid Belt 1"));
++}
++
++function verifyPersistenceAndRemoteMaterialization() {
++  const config = makeConfig();
++  const siteCatalog = createFakeCatalog();
++  const stateStore = createStateStore({ repo: createMemoryRepo() });
++  const service = createContractService({ config, stateStore, siteCatalog });
++  const nowMs = 2_000_000_000_000;
++  const hired = service.hire({
++    ownerCharacterID: 7001,
++    ownerCorporationID: 8001,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, nowMs);
++  const assigned = service.assignSite({
++    ownerCharacterID: 7001,
++    contractID: hired.data.contractID,
++    assignedSiteID: 401,
++  }, nowMs + 1);
++  assert.equal(assigned.success, true);
++  assert.equal(assigned.data.assignedSystemID, 102);
++  assert.equal(assigned.data.assignedSiteID, 401);
++  assert.equal(assigned.data.assignedTargetID, 401);
++  assert.equal(service.assignSite({
++    ownerCharacterID: 7001,
++    contractID: hired.data.contractID,
++    assignedSiteID: 999,
++  }).errorMsg, "INDUSTRIAL_HIRELING_SITE_NOT_FOUND");
++
++  const genericMine = service.issueOrder({
++    ownerCharacterID: 7001,
++    contractID: hired.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, nowMs + 2);
++  assert.equal(genericMine.success, true);
++  assert.equal(genericMine.data.assignedSystemID, 102);
++  assert.equal(genericMine.data.assignedSiteID, 401);
++  assert.equal(genericMine.data.assignedTargetID, 401);
++
++  const beltEntities = new Map([
++    [401, { itemID: 401, position: { x: 40, y: 10, z: -4 } }],
++    [402, { itemID: 402, position: { x: 80, y: 10, z: -4 } }],
++  ]);
++  const dynamicEntities = new Map();
++  const scene = {
++    systemID: 102,
++    sessions: new Map(),
++    getEntityByID(id) {
++      return beltEntities.get(Number(id)) || dynamicEntities.get(Number(id)) || null;
++    },
++  };
++  const scenes = new Map();
++  let ensureSceneCount = 0;
++  const spaceRuntime = {
++    scenes,
++    ensureScene() {
++      ensureSceneCount += 1;
++      throw new Error("remote site assignment must not ensure an unloaded scene");
++    },
++  };
++  let spawnOptions = null;
++  let spawnCount = 0;
++  let destroyCount = 0;
++  function createMiningOperations() {
++    const fleets = new Map();
++    return {
++      fleets,
++      getManagedMiningFleet(fleetID, ownerOptions = {}) {
++        const fleet = fleets.get(Number(fleetID)) || null;
++        return fleet && fleet.operatorID === String(ownerOptions.operatorID || "")
++          ? fleet
++          : null;
++      },
++      destroyManagedMiningFleetsByOwner(ownerOptions = {}) {
++        let destroyedCount = 0;
++        for (const [fleetID, fleet] of fleets.entries()) {
++          if (fleet.operatorID !== String(ownerOptions.operatorID || "")) continue;
++          fleets.delete(fleetID);
++          for (const entityID of fleet.entityIDs) dynamicEntities.delete(entityID);
++          destroyedCount += 1;
++        }
++        destroyCount += destroyedCount;
++        return { success: true, data: { destroyedCount } };
++      },
++      settleManagedMiningFleetCargo() {
++        return { success: true, data: { transferredVolumeM3: 0 } };
++      },
++      spawnManagedMiningFleet(_scene, options) {
++        spawnOptions = options;
++        spawnCount += 1;
++        const entityID = 500 + spawnCount;
++        dynamicEntities.set(entityID, {
++          itemID: entityID,
++          typeID: 32880,
++          itemName: `Remote Miner Venture ${spawnCount}`,
++          position: { x: 41 + spawnCount, y: 10, z: -4 },
++        });
++        const fleet = {
++          fleetID: 87 + spawnCount,
++          operatorID: String(options.operatorID || ""),
++          entityIDs: [entityID],
++          systemID: 102,
++        };
++        fleets.set(fleet.fleetID, fleet);
++        return {
++          success: true,
++          data: { fleetRecord: fleet, entityIDs: [entityID] },
++        };
++      },
++    };
++  }
++  let miningOperations = createMiningOperations();
++  const runtime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    siteCatalog,
++    identityService: createIdentityService(service),
++    physicalBudget: createPhysicalBudget(),
++    spaceRuntime,
++    miningOperations,
++  });
++  const staleBinding = service.setRuntimeBinding({
++    ownerCharacterID: 7001,
++    contractID: genericMine.data.contractID,
++    runtimeFleetID: 777,
++    runtimeEntityIDs: [778],
++  }, nowMs + 3);
++  const staleStandDown = runtime.standDown(null, staleBinding.data, { nowMs: nowMs + 3 });
++  assert.equal(staleStandDown.success, true);
++  assert.equal(ensureSceneCount, 0, "standing down a stale remote binding must not load its scene");
++  const result = runtime.applyOrder({
++    characterID: 7001,
++    stationid: 601,
++    _space: { systemID: 103, shipID: 999 },
++  }, service.listForCharacter(7001).data.contracts[0], { nowMs: nowMs + 3 });
++  assert.equal(result.success, true);
++  assert.equal(result.data.deferred, true);
++  assert.equal(ensureSceneCount, 0, "an unloaded remote assignment must not ensure a scene");
++  assert.equal(spawnCount, 0, "an unloaded remote assignment must remain virtual");
++
++  scenes.set(102, scene);
++  const observerSession = { characterID: 7990, _space: { systemID: 102, shipID: 990 } };
++  scene.sessions.set("observer", observerSession);
++  const observed = runtime.reconcileForObservedScene(scene, {
++    observerSession,
++    nowMs: nowMs + 4,
++  });
++  assert.equal(observed.success, true);
++  assert.equal(observed.data.rematerializedCount, 1);
++  assert.equal(ensureSceneCount, 0);
++  assert.equal(spawnOptions.centerTarget, beltEntities.get(401));
++  assert.equal(spawnOptions.targetShipID, 401);
++  assert.equal(service.listForCharacter(7001).data.contracts[0].shipTypeID, 32880);
++
++  const detached = runtime.handleEmployerSessionDetaching({
++    characterID: 7001,
++    _space: { systemID: 103, shipID: 999 },
++  }, { nowMs: nowMs + 5, reason: "stargate-jump" });
++  assert.equal(detached.success, true);
++  assert.equal(detached.data.stoodDownCount, 0);
++  assert.equal(detached.data.preservedCount, 1);
++  assert.equal(service.listForCharacter(7001).data.contracts[0].runtimeFleetID, 88);
++  assert.equal(destroyCount, 0, "site miners must survive employer detach");
++
++  const hiredByAnotherOwner = service.hire({
++    ownerCharacterID: 7002,
++    ownerCorporationID: 8002,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, nowMs + 6);
++  service.assignSite({
++    ownerCharacterID: 7002,
++    contractID: hiredByAnotherOwner.data.contractID,
++    assignedSiteID: 402,
++  }, nowMs + 7);
++
++  // A fresh runtime and empty fleet map simulate a process restart. Entering
++  // the system directly (without opening X Command) must clear stale bindings
++  // and restore every owner's matching operation in bounded batches.
++  miningOperations = createMiningOperations();
++  const restartedRuntime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    siteCatalog,
++    identityService: createIdentityService(service),
++    physicalBudget: createPhysicalBudget(),
++    spaceRuntime,
++    miningOperations,
++  });
++  const queue = [];
++  let scheduledBatchCount = 0;
++  sceneLifecycle._testing.reset();
++  const scheduled = sceneLifecycle.handleSceneObserved(scene, observerSession, {
++    hirelingRuntime: restartedRuntime,
++    maxContracts: 1,
++    nowMs: nowMs + 8,
++    schedule(callback) {
++      scheduledBatchCount += 1;
++      queue.push(callback);
++    },
++  });
++  assert.equal(scheduled.success, true);
++  assert.equal(spawnCount, 1, "scene entry work must be deferred off the attach call");
++  while (queue.length > 0) queue.shift()();
++  assert.ok(scheduledBatchCount >= 2, "matching contracts must be split into bounded scene-entry batches");
++  assert.equal(spawnCount, 3, "both owners' miners must rematerialize after direct travel");
++  assert.equal(ensureSceneCount, 0);
++  assert.ok(service.listForCharacter(7001).data.contracts[0].runtimeFleetID > 0);
++  assert.ok(service.listForCharacter(7002).data.contracts[0].runtimeFleetID > 0);
++
++  scene.sessions.clear();
++  const virtualizeQueue = [];
++  sceneLifecycle.handleSceneUnobserved(scene, {
++    hirelingRuntime: restartedRuntime,
++    maxContracts: 1,
++    nowMs: nowMs + 9,
++    schedule(callback) { virtualizeQueue.push(callback); },
++  });
++  while (virtualizeQueue.length > 0) virtualizeQueue.shift()();
++  const persisted = service.listForCharacter(7001).data.contracts[0];
++  assert.equal(persisted.runtimeFleetID, 0, "an unobserved operation must release its physical ship");
++  assert.equal(persisted.order, ORDER.SUPPORT_MINING);
++  assert.equal(persisted.assignedSiteID, 401, "virtualization must preserve the assignment");
++}
++
++function verifyFailedDeploymentRollsBackIdentity() {
++  const config = makeConfig();
++  const siteCatalog = createFakeCatalog();
++  const service = createContractService({
++    config,
++    stateStore: createStateStore({ repo: createMemoryRepo() }),
++    siteCatalog,
++  });
++  const hired = service.hire({
++    ownerCharacterID: 7090,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, 2_007_000_000_000);
++  const assigned = service.assignSite({
++    ownerCharacterID: 7090,
++    contractID: hired.data.contractID,
++    assignedSiteID: 401,
++  }, 2_007_000_000_001);
++  const scene = {
++    systemID: 102,
++    sessions: new Map([["observer", { characterID: 7991 }]]),
++    getEntityByID(id) {
++      return Number(id) === 401
++        ? { itemID: 401, position: { x: 1, y: 2, z: 3 } }
++        : null;
++    },
++  };
++  const budget = createPhysicalBudget();
++  let markedInSpace = 0;
++  let markedDocked = 0;
++  const runtime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    siteCatalog,
++    spaceRuntime: { scenes: new Map([[102, scene]]) },
++    physicalBudget: budget,
++    identityService: {
++      markInSpace(contract) {
++        markedInSpace += 1;
++        return {
++          success: true,
++          data: {
++            contract,
++            actorID: "failed_spawn_actor",
++            pilot: { characterID: 2_120_004_099, characterName: "Rollback Miner" },
++          },
++        };
++      },
++      markDocked(contract) {
++        markedDocked += 1;
++        return { success: true, data: { contract } };
++      },
++    },
++    miningOperations: {
++      getManagedMiningFleet() { return null; },
++      destroyManagedMiningFleetsByOwner() {
++        return { success: true, data: { destroyedCount: 0 } };
++      },
++      spawnManagedMiningFleet() {
++        return { success: false, errorMsg: "TEST_SPAWN_FAILED" };
++      },
++    },
++  });
++  const failed = runtime.materializeMiner(null, assigned.data, {
++    scene,
++    nowMs: 2_007_000_000_002,
++  });
++  assert.equal(failed.success, false);
++  assert.equal(markedInSpace, 1);
++  assert.equal(markedDocked, 1, "failed spawn must return the persistent pilot identity to docked");
++  assert.equal(
++    budget.getReservation(`industrial_hireling:${assigned.data.contractID}`),
++    null,
++    "failed spawn must release its physical budget reservation",
++  );
++
++  let budgetDeniedIdentityCalls = 0;
++  const budgetDeniedRuntime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    siteCatalog,
++    spaceRuntime: { scenes: new Map([[102, scene]]) },
++    physicalBudget: {
++      reserve() { return { success: false, reason: "SYSTEM_LIMIT" }; },
++      release() { return false; },
++      getReservation() { return null; },
++    },
++    identityService: {
++      markInSpace() {
++        budgetDeniedIdentityCalls += 1;
++        throw new Error("identity must not be changed when the physical budget rejects deployment");
++      },
++      markDocked(contract) { return { success: true, data: { contract } }; },
++    },
++    miningOperations: {
++      getManagedMiningFleet() { return null; },
++      destroyManagedMiningFleetsByOwner() {
++        return { success: true, data: { destroyedCount: 0 } };
++      },
++      spawnManagedMiningFleet() {
++        throw new Error("spawn must not run when the physical budget rejects deployment");
++      },
++    },
++  });
++  const denied = budgetDeniedRuntime.materializeMiner(null, assigned.data, {
++    scene,
++    nowMs: 2_007_000_000_003,
++  });
++  assert.equal(denied.errorMsg, "INDUSTRIAL_HIRELING_PHYSICAL_BUDGET_FULL");
++  assert.equal(budgetDeniedIdentityCalls, 0);
++}
++
++function verifyOrderAssignmentSemantics() {
++  const config = makeConfig();
++  const siteCatalog = createFakeCatalog();
++  const service = createContractService({
++    config,
++    stateStore: createStateStore({ repo: createMemoryRepo() }),
++    siteCatalog,
++  });
++  const hired = service.hire({
++    ownerCharacterID: 7010,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, 2_006_000_000_000);
++  let contract = service.assignSite({
++    ownerCharacterID: 7010,
++    contractID: hired.data.contractID,
++    assignedSiteID: 401,
++  }, 2_006_000_000_001).data;
++
++  let commandAppliedContract = null;
++  const commandMine = executeIndustrialHirelingCommand(
++    {
++      characterID: 7010,
++      _space: { systemID: 103, shipID: 999 },
++    },
++    "order 1 mine",
++    {
++      contractService: service,
++      config,
++      hirelingRuntime: {
++        applyOrder(_session, orderedContract) {
++          commandAppliedContract = orderedContract;
++          return { success: true, data: { contract: orderedContract } };
++        },
++      },
++      nowMs: 2_006_000_000_002,
++    },
++  );
++  assert.equal(commandMine.success, true, commandMine.message);
++  assert.equal(commandAppliedContract.assignedSiteID, 401);
++  assert.equal(commandAppliedContract.assignedSystemID, 102);
++  assert.equal(commandAppliedContract.assignedTargetID, 401);
++  contract = service.listForCharacter(7010).data.contracts[0];
++
++  contract = service.issueOrder({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    order: ORDER.STANDBY,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_006_000_000_003).data;
++  assert.equal(contract.assignedSiteID, 401, "standby must retain the selected belt");
++  assert.equal(contract.assignedSystemID, 102);
++  assert.equal(contract.assignedTargetID, 401);
++
++  const paused = service.pause({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++  }, 2_006_000_000_004);
++  const resumed = service.resume({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++  }, 2_006_000_000_005);
++  assert.equal(paused.data.assignedSiteID, 401);
++  assert.equal(resumed.data.assignedSiteID, 401, "resume must retain the selected belt");
++
++  contract = service.issueOrder({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_006_000_000_006).data;
++  assert.equal(contract.assignedSiteID, 401, "generic mine must retain the selected belt");
++  assert.equal(contract.assignedSystemID, 102);
++  assert.equal(contract.assignedTargetID, 401);
++
++  contract = service.issueOrder({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    order: ORDER.RETURN_HOME,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_006_000_000_007).data;
++  assert.equal(contract.assignedSiteID, 0, "home must release the selected belt");
++  assert.equal(contract.assignedSystemID, 0);
++  assert.equal(contract.assignedTargetID, 0);
++
++  contract = service.assignSite({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    assignedSiteID: 402,
++  }, 2_006_000_000_008).data;
++  contract = service.issueOrder({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    order: ORDER.EMERGENCY_WITHDRAW,
++  }, 2_006_000_000_009).data;
++  assert.equal(contract.assignedSiteID, 0, "withdraw must release the selected belt");
++  assert.equal(contract.assignedSystemID, 0);
++  assert.equal(contract.assignedTargetID, 0);
++
++  contract = service.assignSite({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    assignedSiteID: 401,
++  }, 2_006_000_000_010).data;
++  contract = service.issueOrder({
++    ownerCharacterID: 7010,
++    contractID: contract.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSiteID: 0,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_006_000_000_011).data;
++  assert.equal(contract.assignedSiteID, 0, "an explicit zero must select legacy mine-here mode");
++  assert.equal(contract.assignedSystemID, 103);
++  assert.equal(contract.assignedTargetID, 999);
++}
++
++function verifyRemoteSiteFeatureGate() {
++  const siteCatalog = createFakeCatalog();
++  const stateStore = createStateStore({ repo: createMemoryRepo() });
++  const service = createContractService({
++    config: makeConfig({ industrialHirelingsRemoteSitesEnabled: false }),
++    stateStore,
++    siteCatalog,
++  });
++  const hired = service.hire({
++    ownerCharacterID: 7999,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, 2_005_000_000_000);
++  assert.equal(hired.success, true);
++  assert.equal(service.assignSite({
++    ownerCharacterID: 7999,
++    contractID: hired.data.contractID,
++    assignedSiteID: 401,
++  }).errorMsg, "INDUSTRIAL_HIRELING_REMOTE_SITES_DISABLED");
++
++  const enabledService = createContractService({
++    config: makeConfig(),
++    stateStore,
++    siteCatalog,
++  });
++  const savedAssignment = enabledService.assignSite({
++    ownerCharacterID: 7999,
++    contractID: hired.data.contractID,
++    assignedSiteID: 401,
++  }, 2_005_000_000_001);
++  assert.equal(savedAssignment.success, true);
++
++  const legacyMine = service.issueOrder({
++    ownerCharacterID: 7999,
++    contractID: hired.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_005_000_000_002);
++  assert.equal(legacyMine.success, true);
++  assert.equal(legacyMine.data.assignedSiteID, 401);
++  assert.equal(legacyMine.data.assignedSystemID, 102);
++  assert.equal(legacyMine.data.assignedTargetID, 401);
++
++  const legacyStandby = service.issueOrder({
++    ownerCharacterID: 7999,
++    contractID: hired.data.contractID,
++    order: ORDER.STANDBY,
++    assignedSystemID: 103,
++    assignedTargetID: 999,
++  }, 2_005_000_000_003);
++  assert.equal(legacyStandby.success, true);
++  assert.equal(legacyStandby.data.assignedSiteID, 401);
++  assert.equal(legacyStandby.data.assignedSystemID, 102);
++  assert.equal(legacyStandby.data.assignedTargetID, 401);
++
++  const xCommandResult = assignMinerToSite(
++    7999,
++    hired.data.contractID,
++    { siteID: 401 },
++    {
++      config: makeConfig({ industrialHirelingsRemoteSitesEnabled: false }),
++      contractService: service,
++      siteCatalog,
++      session: { characterID: 7999, stationid: 601 },
++    },
++  );
++  assert.equal(xCommandResult.errorMsg, "X_COMMAND_REMOTE_SITES_DISABLED");
++  const xCommandModuleDisabled = assignMinerToSite(
++    7999,
++    hired.data.contractID,
++    { siteID: 401 },
++    {
++      config: makeConfig({ xCommandIndustrialEnabled: false }),
++      contractService: service,
++      siteCatalog,
++      session: { characterID: 7999, stationid: 601 },
++    },
++  );
++  assert.equal(xCommandModuleDisabled.errorMsg, "X_COMMAND_INDUSTRIAL_DISABLED");
++  const disabledMutation = performAction(
++    7999,
++    "hire",
++    { role: "miner" },
++    { config: makeConfig({ xCommandIndustrialEnabled: false }) },
++  );
++  assert.equal(disabledMutation.errorMsg, "X_COMMAND_INDUSTRIAL_DISABLED");
++}
++
++function verifyXCommandPayloadAndAction() {
++  const config = makeConfig();
++  const siteCatalog = createFakeCatalog();
++  const service = createContractService({
++    config,
++    stateStore: createStateStore({ repo: createMemoryRepo() }),
++    siteCatalog,
++  });
++  const hired = service.hire({
++    ownerCharacterID: 7002,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, 2_010_000_000_000);
++  let appliedContract = null;
++  const result = assignMinerToSite(
++    7002,
++    hired.data.contractID,
++    { siteID: 401 },
++    {
++      config,
++      contractService: service,
++      siteCatalog,
++      session: { characterID: 7002, stationid: 601, solarsystemid2: 101 },
++      hirelingRuntime: {
++        applyOrder(_session, contract) {
++          appliedContract = contract;
++          return { success: true, data: { contract, deferred: true } };
++        },
++        standDown() { throw new Error("a fresh contract must not be stood down"); },
++      },
++      nowMs: 2_010_000_000_001,
++    },
++  );
++  assert.equal(result.success, true);
++  assert.match(result.message, /will deploy when a capsuleer enters that system/i);
++  assert.equal(appliedContract.assignedSiteID, 401);
++  assert.equal(result.data.contracts[0].assignedSiteName, "Remote IV - Asteroid Belt 1");
++  assert.equal(result.data.contracts[0].assignedSystemName, "Remote");
++  assert.equal(result.data.contracts[0].phase, "awaiting_deployment");
++  assert.match(result.data.contracts[0].displayName, /Miner Contract #1/);
++  assert.deepEqual(result.data.systems.map((system) => system.systemID), [101, 102]);
++  assert.equal(result.data.systems[1].sites[0].availability, "assigned");
++  assert.equal(result.data.systems[1].sites[0].assignedContractID, hired.data.contractID);
++
++  const sanitized = sanitizeContract(appliedContract, { siteCatalog });
++  assert.equal(sanitized.assignedSiteID, 401);
++  assert.equal(sanitized.assignedSiteName, "Remote IV - Asteroid Belt 1");
++  assert.equal(Object.prototype.hasOwnProperty.call(sanitized, "ownerCharacterID"), false);
++
++  const operationalSystems = buildOperationalSystems(
++    [appliedContract],
++    { solarSystemID: 103 },
++    siteCatalog,
++  );
++  assert.deepEqual(
++    operationalSystems.map((system) => system.systemID),
++    [101, 102, 103],
++  );
++}
++
++function verifyXCommandStateChangedMessaging() {
++  const config = makeConfig();
++  const siteCatalog = createFakeCatalog();
++  const service = createContractService({
++    config,
++    stateStore: createStateStore({ repo: createMemoryRepo() }),
++    siteCatalog,
++  });
++  const hired = service.hire({
++    ownerCharacterID: 7401,
++    role: ROLE.MINER,
++    homeStationID: 601,
++  }, 2_023_000_000_000);
++  const result = assignMinerToSite(
++    7401,
++    hired.data.contractID,
++    { siteID: 401 },
++    {
++      config,
++      contractService: service,
++      siteCatalog,
++      session: { characterID: 7401, stationid: 601 },
++      hirelingRuntime: {
++        applyOrder(_session, contract) {
++          const standby = service.issueOrder({
++            ownerCharacterID: contract.ownerCharacterID,
++            contractID: contract.contractID,
++            order: ORDER.STANDBY,
++          }, 2_023_000_000_001);
++          return {
++            success: true,
++            data: {
++              contract: standby.data,
++              skipped: true,
++              stateChanged: true,
++              reason: "contract_state_changed",
++              message:
++                "The previous hull was lost and the contract moved to standby; " +
++                "no replacement ship was deployed.",
++            },
++          };
++        },
++      },
++      nowMs: 2_023_000_000_001,
++    },
++  );
++  assert.equal(result.success, true);
++  assert.match(result.message, /moved to standby/i);
++  assert.match(result.message, /no replacement ship was deployed/i);
++  assert.doesNotMatch(result.message, /will deploy|is deployed at/i);
++  assert.equal(service.listForCharacter(7401).data.contracts[0].order, ORDER.STANDBY);
++}
++
++function verifyMissingFleetHullLossStaysStandby() {
++  for (const [mode, ownerCharacterID] of [
++    ["scene", 7101],
++    ["session", 7102],
++    ["apply_order", 7103],
++  ]) {
++    const config = makeConfig();
++    const siteCatalog = createFakeCatalog();
++    const service = createContractService({
++      config,
++      stateStore: createStateStore({ repo: createMemoryRepo() }),
++      siteCatalog,
++    });
++    const nowMs = 2_020_000_000_000 + ownerCharacterID;
++    const hired = service.hire({
++      ownerCharacterID,
++      role: ROLE.MINER,
++      homeStationID: 601,
++    }, nowMs);
++    const assigned = service.assignSite({
++      ownerCharacterID,
++      contractID: hired.data.contractID,
++      assignedSiteID: 401,
++    }, nowMs + 1);
++    const secondOwnerCharacterID = ownerCharacterID + 100;
++    const secondAssigned = mode === "scene"
++      ? service.assignSite({
++          ownerCharacterID: secondOwnerCharacterID,
++          contractID: service.hire({
++            ownerCharacterID: secondOwnerCharacterID,
++            role: ROLE.MINER,
++            homeStationID: 601,
++          }, nowMs + 1).data.contractID,
++          assignedSiteID: 402,
++        }, nowMs + 2)
++      : null;
++    const dynamicEntities = new Map();
++    const observerSession = {
++      characterID: ownerCharacterID,
++      _space: { systemID: 102, shipID: 990 },
++    };
++    const scene = {
++      systemID: 102,
++      sessions: new Map([["observer", observerSession]]),
++      getEntityByID(id) {
++        if ([401, 402].includes(Number(id))) {
++          return { itemID: Number(id), position: { x: 4, y: 1, z: -2 } };
++        }
++        return dynamicEntities.get(Number(id)) || null;
++      },
++    };
++    const budget = createPhysicalBudget();
++    const baseIdentityService = createIdentityService(service);
++    let markInSpaceCount = 0;
++    let markDockedCount = 0;
++    const markedInSpaceContractIDs = [];
++    const markedDockedContractIDs = [];
++    const identityService = {
++      markInSpace(...args) {
++        markInSpaceCount += 1;
++        markedInSpaceContractIDs.push(String(args[0] && args[0].contractID || ""));
++        return baseIdentityService.markInSpace(...args);
++      },
++      markDocked(...args) {
++        markDockedCount += 1;
++        markedDockedContractIDs.push(String(args[0] && args[0].contractID || ""));
++        return baseIdentityService.markDocked(...args);
++      },
++    };
++    const fleets = new Map();
++    const cleanupByFleetID = new Map();
++    const spawnedOperatorIDs = [];
++    let missingFleetID = 0;
++    let spawnCount = 0;
++    let lastSpawnOptions = null;
++    const miningOperations = {
++      getManagedMiningFleet(fleetID, ownerOptions = {}) {
++        const fleet = fleets.get(Number(fleetID)) || null;
++        if (
++          !fleet ||
++          fleet.fleetID !== Number(fleetID) ||
++          fleet.operatorID !== String(ownerOptions.operatorID || "")
++        ) {
++          return null;
++        }
++        if (fleet.fleetID === missingFleetID) {
++          fleets.delete(fleet.fleetID);
++          for (const entityID of fleet.entityIDs) dynamicEntities.delete(entityID);
++          const cleanup = cleanupByFleetID.get(fleet.fleetID);
++          cleanupByFleetID.delete(fleet.fleetID);
++          cleanup({
++            fleetID: fleet.fleetID,
++            operatorKind: fleet.operatorKind,
++            operatorID: fleet.operatorID,
++            reason: "entities_missing",
++          });
++          return null;
++        }
++        return fleet;
++      },
++      destroyManagedMiningFleetsByOwner() {
++        return { success: true, data: { destroyedCount: 0 } };
++      },
++      spawnManagedMiningFleet(_scene, options) {
++        spawnCount += 1;
++        lastSpawnOptions = options;
++        spawnedOperatorIDs.push(String(options.operatorID || ""));
++        const entityID = 900 + ownerCharacterID + spawnCount;
++        dynamicEntities.set(entityID, {
++          itemID: entityID,
++          typeID: 32880,
++          itemName: `Loss Test Venture ${ownerCharacterID}`,
++          position: { x: 5, y: 1, z: -2 },
++        });
++        const fleet = {
++          fleetID: 800 + ownerCharacterID + spawnCount,
++          operatorKind: String(options.operatorKind || ""),
++          operatorID: String(options.operatorID || ""),
++          entityIDs: [entityID],
++          systemID: 102,
++        };
++        fleets.set(fleet.fleetID, fleet);
++        cleanupByFleetID.set(fleet.fleetID, options.onManagedFleetDestroyed);
++        return {
++          success: true,
++          data: { fleetRecord: fleet, entityIDs: [entityID] },
++        };
++      },
++    };
++    const runtime = createIndustrialHirelingRuntime({
++      config,
++      contractService: service,
++      siteCatalog,
++      identityService,
++      physicalBudget: budget,
++      spaceRuntime: { scenes: new Map([[102, scene]]) },
++      miningOperations,
++    });
++    const deployed = runtime.materializeMiner(observerSession, assigned.data, {
++      scene,
++      nowMs: nowMs + 2,
++    });
++    assert.equal(deployed.success, true);
++    assert.equal(spawnCount, 1);
++    assert.equal(lastSpawnOptions.physicalShipLimit, 1);
++    missingFleetID = deployed.data.fleetRecord.fleetID;
++    const reservationID = `industrial_hireling:${assigned.data.contractID}`;
++    assert.ok(budget.getReservation(reservationID));
++
++    if (mode === "scene") {
++      const queue = [];
++      sceneLifecycle._testing.reset();
++      const scheduled = sceneLifecycle.handleSceneObserved(scene, observerSession, {
++        hirelingRuntime: runtime,
++        maxContracts: 1,
++        nowMs: nowMs + 3,
++        schedule(callback) { queue.push(callback); },
++      });
++      assert.equal(scheduled.success, true);
++      assert.equal(queue.length, 1);
++      queue.shift()();
++      const afterFirstA = service.listForCharacter(ownerCharacterID).data.contracts[0];
++      const afterFirstB = service.listForCharacter(secondOwnerCharacterID).data.contracts[0];
++      assert.equal(afterFirstA.order, ORDER.STANDBY);
++      assert.equal(afterFirstB.runtimeFleetID, 0);
++      assert.equal(spawnCount, 1, "batch one must prune A without rebounding or reaching B");
++      assert.equal(queue.length, 1, "batch one must schedule the still-eligible contract B");
++      while (queue.length > 0) queue.shift()();
++      assert.equal(
++        spawnedOperatorIDs.filter((operatorID) => operatorID === assigned.data.contractID).length,
++        1,
++        "batch reconciliation must not resurrect contract A after its hull loss",
++      );
++      assert.equal(
++        spawnedOperatorIDs.filter((operatorID) => operatorID === secondAssigned.data.contractID).length,
++        1,
++        "contract B must deploy after contract A leaves the eligible list in batch one",
++      );
++      const secondPersisted = service.listForCharacter(secondOwnerCharacterID).data.contracts[0];
++      assert.ok(secondPersisted.runtimeFleetID > 0);
++    } else if (mode === "session") {
++      const reconciled = runtime.reconcileForSession(observerSession, { nowMs: nowMs + 3 });
++      assert.equal(reconciled.success, true, "session reconciliation must handle a pruned fleet");
++      assert.equal(reconciled.data.rematerializedCount, 0);
++      assert.equal(spawnCount, 1, "session reconciliation must not resurrect a standby hull");
++    } else {
++      const current = service.listForCharacter(ownerCharacterID).data.contracts[0];
++      const applied = executeIndustrialHirelingCommand(
++        observerSession,
++        `order ${current.contractID} mine`,
++        {
++          contractService: service,
++          config,
++          hirelingRuntime: runtime,
++          nowMs: nowMs + 3,
++        },
++      );
++      assert.equal(applied.success, true);
++      assert.match(applied.message, /moved to standby/i);
++      assert.match(applied.message, /no replacement ship was deployed/i);
++      assert.doesNotMatch(applied.message, /will deploy/i);
++      assert.equal(spawnCount, 1, "direct applyOrder must not resurrect a standby hull");
++    }
++    const persisted = service.listForCharacter(ownerCharacterID).data.contracts[0];
++    assert.equal(persisted.order, ORDER.STANDBY);
++    assert.equal(persisted.runtimeFleetID, 0);
++    assert.deepEqual(persisted.runtimeEntityIDs, []);
++    assert.equal(
++      budget.getReservation(reservationID),
++      null,
++      `${mode} reconciliation must not leak or reacquire the physical reservation`,
++    );
++    assert.equal(
++      markedInSpaceContractIDs.filter((contractID) => contractID === assigned.data.contractID).length,
++      1,
++      `${mode} must not mark contract A's replacement identity in space`,
++    );
++    assert.ok(
++      markedDockedContractIDs.includes(assigned.data.contractID),
++      `${mode} cleanup must leave contract A's identity docked`,
++    );
++    assert.ok(markInSpaceCount >= 1);
++    assert.ok(markDockedCount >= 1);
++  }
++}
++
++function verifyDirectHaulerHullLossStaysStandby() {
++  const config = makeConfig();
++  const service = createContractService({
++    config,
++    stateStore: createStateStore({ repo: createMemoryRepo() }),
++    siteCatalog: createFakeCatalog(),
++  });
++  const nowMs = 2_021_000_000_000;
++  const hired = service.hire({
++    ownerCharacterID: 7201,
++    role: ROLE.HAULER,
++    homeStationID: 601,
++  }, nowMs);
++  const ordered = service.issueOrder({
++    ownerCharacterID: 7201,
++    contractID: hired.data.contractID,
++    order: ORDER.HAUL_OPERATION,
++    assignedSystemID: 101,
++    assignedTargetID: 990,
++    destinationStationID: 601,
++  }, nowMs + 1);
++  assert.equal(ordered.success, true);
++
++  const playerEntity = { itemID: 990, position: { x: 0, y: 0, z: 0 } };
++  const containerEntity = { itemID: 991, position: { x: 10, y: 0, z: 0 } };
++  const haulerEntity = {
++    itemID: 992,
++    typeID: 20_129,
++    itemName: "Loss Test Hauler",
++    position: { x: 9, y: 0, z: 0 },
++  };
++  const dynamicEntities = new Map([
++    [playerEntity.itemID, playerEntity],
++    [containerEntity.itemID, containerEntity],
++    [haulerEntity.itemID, haulerEntity],
++  ]);
++  const scene = {
++    systemID: 101,
++    sessions: new Map(),
++    getEntityByID(id) { return dynamicEntities.get(Number(id)) || null; },
++  };
++  const session = {
++    characterID: 7201,
++    stationid: 601,
++    _space: { systemID: 101, shipID: playerEntity.itemID },
++  };
++  const budget = createPhysicalBudget();
++  const baseIdentityService = createIdentityService(service);
++  let markInSpaceCount = 0;
++  let markDockedCount = 0;
++  const identityService = {
++    markInSpace(...args) {
++      markInSpaceCount += 1;
++      return baseIdentityService.markInSpace(...args);
++    },
++    markDocked(...args) {
++      markDockedCount += 1;
++      return baseIdentityService.markDocked(...args);
++    },
++  };
++  let cargoReserveCount = 0;
++  const cargoCustody = {
++    reserveNearestContainer() {
++      cargoReserveCount += 1;
++      return {
++        success: true,
++        data: {
++          sourceEntity: containerEntity,
++          manifest: {
++            manifestID: "loss-test-hauler-manifest",
++            status: "reserved",
++            sourceContainerID: containerEntity.itemID,
++            destinationStationID: 601,
++          },
++        },
++      };
++    },
++    cancelReservation() { return { success: true }; },
++    collectReservedManifest() { return { success: true }; },
++  };
++  let fleet = null;
++  let cleanup = null;
++  let entitiesMissing = false;
++  let spawnCount = 0;
++  const miningOperations = {
++    getManagedMiningFleet(fleetID, ownerOptions = {}) {
++      if (
++        !fleet ||
++        fleet.fleetID !== Number(fleetID) ||
++        fleet.operatorID !== String(ownerOptions.operatorID || "")
++      ) {
++        return null;
++      }
++      if (entitiesMissing) {
++        const missingFleet = fleet;
++        fleet = null;
++        dynamicEntities.delete(haulerEntity.itemID);
++        cleanup({
++          fleetID: missingFleet.fleetID,
++          operatorKind: missingFleet.operatorKind,
++          operatorID: missingFleet.operatorID,
++          reason: "entities_missing",
++        });
++        return null;
++      }
++      return fleet;
++    },
++    destroyManagedMiningFleetsByOwner() {
++      return { success: true, data: { destroyedCount: 0 } };
++    },
++    spawnManagedMiningHauler(_scene, options) {
++      spawnCount += 1;
++      cleanup = options.onManagedFleetDestroyed;
++      fleet = {
++        fleetID: 1_777,
++        operatorKind: String(options.operatorKind || ""),
++        operatorID: String(options.operatorID || ""),
++        entityIDs: [haulerEntity.itemID],
++        systemID: 101,
++      };
++      return {
++        success: true,
++        data: { fleetRecord: fleet, entityIDs: [haulerEntity.itemID] },
++      };
++    },
++  };
++  const runtime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    cargoCustody,
++    identityService,
++    physicalBudget: budget,
++    spaceRuntime: {
++      scenes: new Map([[101, scene]]),
++      ensureScene(systemID) { return Number(systemID) === 101 ? scene : null; },
++    },
++    miningOperations,
++  });
++  const deployed = runtime.applyOrder(session, ordered.data, { nowMs: nowMs + 2 });
++  assert.equal(deployed.success, true, JSON.stringify(deployed));
++  assert.equal(spawnCount, 1);
++  assert.equal(cargoReserveCount, 1);
++  const reservationID = `industrial_hireling:${ordered.data.contractID}`;
++  assert.ok(budget.getReservation(reservationID));
++
++  entitiesMissing = true;
++  const current = service.listForCharacter(7201).data.contracts[0];
++  const reapplied = runtime.applyOrder(session, current, { nowMs: nowMs + 3 });
++  assert.equal(reapplied.success, true);
++  assert.equal(reapplied.data.skipped, true);
++  assert.equal(reapplied.data.stateChanged, true);
++  assert.equal(reapplied.data.reason, "contract_state_changed");
++  assert.equal(spawnCount, 1, "direct hauler applyOrder must not replace a lost standby hull");
++  assert.equal(cargoReserveCount, 1, "standby reconciliation must not reserve cargo again");
++  const persisted = service.listForCharacter(7201).data.contracts[0];
++  assert.equal(persisted.order, ORDER.STANDBY);
++  assert.equal(persisted.runtimeFleetID, 0);
++  assert.equal(budget.getReservation(reservationID), null);
++  assert.equal(markInSpaceCount, 1, "the lost hauler identity must not be put back in space");
++  assert.ok(markDockedCount >= 1);
++}
++
++function verifyManagedGroupPhysicalShipLimit() {
++  const miningOperations = require(path.join(
++    __dirname,
++    "../src/services/mining/miningNpcOperations",
++  ));
++  const npcService = require(path.join(__dirname, "../src/space/npc"));
++  const originals = {
++    spawnNpcGroupInSystem: npcService.spawnNpcGroupInSystem,
++    spawnNpcBatchInSystem: npcService.spawnNpcBatchInSystem,
++    setBehaviorOverrides: npcService.setBehaviorOverrides,
++    getControllerByEntityID: npcService.getControllerByEntityID,
++    issueManualOrder: npcService.issueManualOrder,
++    destroyNpcControllerByEntityID: npcService.destroyNpcControllerByEntityID,
++    warpBatchToPoints: npcService.runtime.warpBatchToPoints,
++    random: Math.random,
++  };
++  let nextEntityID = 50_000;
++  let groupCalls = [];
++  let batchCalls = [];
++  let destroyCalls = [];
++  const controllers = new Map();
++  function makeSpawned(profileID) {
++    const entity = {
++      itemID: nextEntityID++,
++      typeID: 32880,
++      itemName: profileID,
++      position: { x: 1, y: 2, z: 3 },
++    };
++    controllers.set(entity.itemID, { entity });
++    return { entity, profile: { profileID } };
++  }
++  try {
++    npcService.spawnNpcGroupInSystem = (_systemID, options) => {
++      groupCalls.push(clone(options));
++      return {
++        success: true,
++        data: {
++          spawned: [
++            makeSpawned("ore_mining_venture"),
++            makeSpawned("ore_mining_venture"),
++            makeSpawned("ore_mining_venture"),
++            makeSpawned("ore_mining_retriever"),
++            makeSpawned("ore_mining_retriever"),
++          ],
++          partialFailure: null,
++        },
++      };
++    };
++    npcService.spawnNpcBatchInSystem = (_systemID, options) => {
++      batchCalls.push(clone(options));
++      return {
++        success: true,
++        data: {
++          selectionKind: "profile",
++          selectionID: options.profileQuery,
++          selectionName: options.profileQuery,
++          requestedAmount: options.amount,
++          spawned: [makeSpawned(options.profileQuery)],
++          partialFailure: null,
++        },
++      };
++    };
++    npcService.setBehaviorOverrides = () => ({ success: true });
++    npcService.getControllerByEntityID = (entityID) => controllers.get(Number(entityID)) || null;
++    npcService.issueManualOrder = () => ({ success: true });
++    npcService.destroyNpcControllerByEntityID = (entityID) => {
++      destroyCalls.push(Number(entityID));
++      controllers.delete(Number(entityID));
++      return { success: true };
++    };
++    npcService.runtime.warpBatchToPoints = () => ({ success: true });
++    miningOperations._testing.clearState();
++
++    const centerTarget = {
++      itemID: 401,
++      position: { x: 10, y: 20, z: 30 },
++      direction: { x: 1, y: 0, z: 0 },
++    };
++    const originAnchor = {
++      position: { x: -100, y: -200, z: -300 },
++      direction: { x: 1, y: 0, z: 0 },
++    };
++    const scene = {
++      systemID: 30030141,
++      staticEntities: [],
++      _miningRuntimeState: {},
++      getEntityByID(entityID) {
++        if (Number(entityID) === centerTarget.itemID) return centerTarget;
++        const controller = controllers.get(Number(entityID));
++        return controller ? controller.entity : null;
++      },
++    };
++    const managedMiner = miningOperations.spawnManagedMiningFleet(scene, {
++      operatorKind: "industrial_hireling",
++      operatorID: "industrial-hireling-cap-test-miner",
++      centerTarget,
++      originAnchor,
++      minerQuery: "npc_mining_ops_highsec",
++      minerAmount: 1,
++      haulerAmount: 1,
++      haulerQuery: "npc_mining_ops_highsec",
++      physicalShipLimit: 1,
++    });
++    assert.equal(managedMiner.success, true);
++    assert.equal(managedMiner.data.entityIDs.length, 1);
++    assert.equal(managedMiner.data.fleetRecord.physicalShipLimit, 1);
++    assert.equal(groupCalls.length, 0, "a capped managed miner must not expand the whole group");
++    assert.equal(batchCalls.length, 1);
++    assert.equal(batchCalls[0].profileQuery, "ore_mining_venture");
++    assert.equal(batchCalls[0].amount, 1);
++
++    miningOperations._testing.clearState();
++    groupCalls = [];
++    batchCalls = [];
++    const managedHauler = miningOperations.spawnManagedMiningHauler(scene, {
++      operatorKind: "industrial_hireling",
++      operatorID: "industrial-hireling-cap-test-hauler",
++      externalContainerID: centerTarget.itemID,
++      originAnchor,
++      haulerQuery: "npc_mining_ops_highsec",
++      physicalShipLimit: 1,
++    });
++    assert.equal(managedHauler.success, true);
++    assert.equal(managedHauler.data.entityIDs.length, 1);
++    assert.equal(managedHauler.data.fleetRecord.physicalShipLimit, 1);
++    assert.equal(groupCalls.length, 0, "a capped managed hauler must not expand the whole group");
++    assert.equal(batchCalls.length, 1);
++    assert.equal(batchCalls[0].amount, 1);
++
++    miningOperations._testing.clearState();
++    groupCalls = [];
++    batchCalls = [];
++    const ambient = miningOperations._testing.spawnFleetWing(
++      scene.systemID,
++      centerTarget,
++      {
++        amount: 1,
++        profileQuery: "npc_mining_ops_highsec",
++        warpIn: false,
++      },
++    );
++    assert.equal(ambient.success, true);
++    assert.equal(ambient.data.spawned.length, 5);
++    assert.equal(groupCalls.length, 1, "an uncapped ambient amount of one remains one full group");
++    assert.equal(batchCalls.length, 0);
++
++    groupCalls = [];
++    batchCalls = [];
++    Math.random = () => 0.999999;
++    const pooledAndRanged = miningOperations._testing.spawnFleetWing(
++      scene.systemID,
++      centerTarget,
++      {
++        amount: 1,
++        profileQuery: "blood_raider_gate_ambush",
++        physicalShipLimit: 4,
++        warpIn: false,
++      },
++    );
++    assert.equal(pooledAndRanged.success, true);
++    assert.equal(pooledAndRanged.data.spawned.length, 4);
++    assert.equal(groupCalls.length, 0);
++    assert.equal(batchCalls.length, 4, "capped planning must include ranged spawn-pool entries");
++    assert.deepEqual(
++      batchCalls.slice(0, 3).map((call) => call.profileQuery),
++      ["generic_hostile", "generic_hostile", "blood_raider_prophecy"],
++    );
++    assert.ok(String(batchCalls[3].profileQuery || "").length > 0);
++
++    miningOperations._testing.clearState();
++    groupCalls = [];
++    batchCalls = [];
++    destroyCalls = [];
++    npcService.runtime.warpBatchToPoints = () => ({
++      success: false,
++      errorMsg: "TEST_WARP_FAILED",
++    });
++    const failedWing = miningOperations._testing.spawnFleetWing(
++      scene.systemID,
++      centerTarget,
++      {
++        amount: 1,
++        profileQuery: "npc_mining_ops_highsec",
++        physicalShipLimit: 2,
++        warpIn: true,
++      },
++    );
++    assert.equal(failedWing.success, false);
++    assert.equal(failedWing.errorMsg, "TEST_WARP_FAILED");
++    assert.equal(batchCalls.length, 2);
++    assert.equal(destroyCalls.length, 2, "warp failure must destroy every pre-warp entity");
++
++    batchCalls = [];
++    destroyCalls = [];
++    const warpConfig = makeConfig();
++    const warpSiteCatalog = createFakeCatalog();
++    const warpService = createContractService({
++      config: warpConfig,
++      stateStore: createStateStore({ repo: createMemoryRepo() }),
++      siteCatalog: warpSiteCatalog,
++    });
++    const warpHired = warpService.hire({
++      ownerCharacterID: 7301,
++      role: ROLE.MINER,
++      homeStationID: 601,
++    }, 2_022_000_000_000);
++    const warpAssigned = warpService.assignSite({
++      ownerCharacterID: 7301,
++      contractID: warpHired.data.contractID,
++      assignedSiteID: 401,
++    }, 2_022_000_000_001);
++    const warpCenterTarget = {
++      itemID: 401,
++      position: { x: 10, y: 20, z: 30 },
++      direction: { x: 1, y: 0, z: 0 },
++    };
++    const warpScene = {
++      systemID: 102,
++      sessions: new Map([["observer", { characterID: 7998 }]]),
++      staticEntities: [],
++      _miningRuntimeState: {},
++      getEntityByID(entityID) {
++        if (Number(entityID) === warpCenterTarget.itemID) return warpCenterTarget;
++        const controller = controllers.get(Number(entityID));
++        return controller ? controller.entity : null;
++      },
++    };
++    const warpBudget = createPhysicalBudget();
++    let warpMarkedInSpace = 0;
++    let warpMarkedDocked = 0;
++    const warpRuntime = createIndustrialHirelingRuntime({
++      config: warpConfig,
++      contractService: warpService,
++      siteCatalog: warpSiteCatalog,
++      miningOperations,
++      physicalBudget: warpBudget,
++      spaceRuntime: { scenes: new Map([[102, warpScene]]) },
++      identityService: {
++        markInSpace(contract) {
++          warpMarkedInSpace += 1;
++          return {
++            success: true,
++            data: {
++              contract,
++              actorID: "warp_failure_actor",
++              pilot: { characterID: 2_120_004_301, characterName: "Warp Failure Miner" },
++            },
++          };
++        },
++        markDocked(contract) {
++          warpMarkedDocked += 1;
++          return { success: true, data: { contract } };
++        },
++      },
++    });
++    const warpFailure = warpRuntime.materializeMiner(null, warpAssigned.data, {
++      scene: warpScene,
++      nowMs: 2_022_000_000_002,
++    });
++    assert.equal(warpFailure.success, false);
++    assert.equal(warpFailure.errorMsg, "TEST_WARP_FAILED");
++    assert.equal(batchCalls.length, 1);
++    assert.equal(destroyCalls.length, 1, "warp failure must destroy the entity spawned before warp");
++    assert.equal(
++      warpBudget.getReservation(`industrial_hireling:${warpAssigned.data.contractID}`),
++      null,
++      "runtime must release the physical reservation after warp rollback",
++    );
++    assert.equal(warpMarkedInSpace, 1);
++    assert.equal(warpMarkedDocked, 1, "runtime must return the persistent identity to docked");
++  } finally {
++    miningOperations._testing.clearState();
++    npcService.spawnNpcGroupInSystem = originals.spawnNpcGroupInSystem;
++    npcService.spawnNpcBatchInSystem = originals.spawnNpcBatchInSystem;
++    npcService.setBehaviorOverrides = originals.setBehaviorOverrides;
++    npcService.getControllerByEntityID = originals.getControllerByEntityID;
++    npcService.issueManualOrder = originals.issueManualOrder;
++    npcService.destroyNpcControllerByEntityID = originals.destroyNpcControllerByEntityID;
++    npcService.runtime.warpBatchToPoints = originals.warpBatchToPoints;
++    Math.random = originals.random;
++  }
++}
++
++verifyCatalogAndPublicSurvey();
++verifyPersistenceAndRemoteMaterialization();
++verifyFailedDeploymentRollsBackIdentity();
++verifyOrderAssignmentSemantics();
++verifyRemoteSiteFeatureGate();
++verifyXCommandPayloadAndAction();
++verifyXCommandStateChangedMessaging();
++verifyMissingFleetHullLossStaysStandby();
++verifyDirectHaulerHullLossStaysStandby();
++verifyManagedGroupPhysicalShipLimit();
++
++console.log("Industrial hireling remote-site verification passed.");
+diff --git a/server/src/config/index.js b/server/src/config/index.js
+index 9701fea..5eb1ee4 100644
+--- a/server/src/config/index.js
++++ b/server/src/config/index.js
+@@ -2297,6 +2297,17 @@ const CONFIG_ENTRY_DEFINITIONS = [
+       "Enables hauler contracts and Haul This Operation orders while the industrial-hireling master switch is on.",
+     validValues: "true or false.",
+   },
++  {
++    key: "industrialHirelingsRemoteSitesEnabled",
++    defaultValue: true,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_REMOTE_SITES_ENABLED",
++    envType: "boolean",
++    description: [
++      "Enables site-centric industrial operations, including remote belt discovery and miner assignment through X Command.",
++      "Disable this switch to retain the legacy employer-ship-centered mining order while preserving all saved site assignments.",
++    ],
++    validValues: "true or false.",
++  },
+   {
+     key: "industrialHirelingsMaxActivePerCharacter",
+     defaultValue: 2,
+diff --git a/server/src/services/industrialHirelings/industrialHirelingCommand.js b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+index 17c51d1..272c5a4 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingCommand.js
++++ b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+@@ -195,7 +195,7 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+       success: true,
+       message: contracts.length > 0
+         ? `Industrial hirelings (${contracts.length}): ${contracts.map((contract) => formatContract(contract, options.nowMs)).join("; ")}` +
+-          (needsRedeploy ? " A working order is not deployed; repeat that order while undocked at the operation site." : "")
++          (needsRedeploy ? " A working order is awaiting deployment; use X Command to assign or redeploy it to a mining site." : "")
+         : "You have no industrial hireling contracts. Dock and use /hireling hire miner or /hireling hire hauler.",
+     };
+   }
+diff --git a/server/src/services/industrialHirelings/industrialHirelingContracts.js b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+index c368e69..a2ef23c 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingContracts.js
++++ b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+@@ -53,6 +53,10 @@ function getDefaultStateStore() {
+   return require("./industrialHirelingState").getDefaultStateStore();
+ }
+ 
++function getDefaultSiteCatalog() {
++  return require("./industrialHirelingSites").getDefaultIndustrialMiningSiteCatalog();
++}
++
+ function cloneValue(value) {
+   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+ }
+@@ -75,6 +79,7 @@ function normalizeOrder(value) {
+ function createContractService(options = {}) {
+   const config = options.config || getDefaultConfig();
+   let stateStore = options.stateStore || null;
++  let siteCatalog = options.siteCatalog || null;
+ 
+   function getStateStore() {
+     if (!stateStore) {
+@@ -83,6 +88,13 @@ function createContractService(options = {}) {
+     return stateStore;
+   }
+ 
++  function getSiteCatalog() {
++    if (!siteCatalog) {
++      siteCatalog = getDefaultSiteCatalog();
++    }
++    return siteCatalog;
++  }
++
+   function getFeatureState(roleArg = null) {
+     const role = roleArg == null ? null : normalizeRole(roleArg);
+     const livingUniverseEnabled = config.livingUniverseEnabled === true;
+@@ -157,11 +169,14 @@ function createContractService(options = {}) {
+       order: ORDER.STANDBY,
+       homeStationID: toPositiveInt(input.homeStationID, 0),
+       assignedSystemID: 0,
++      assignedSiteID: 0,
+       assignedTargetID: 0,
+       destinationStationID: toPositiveInt(input.homeStationID, 0),
+       runtimeFleetID: 0,
+       runtimeEntityIDs: [],
+       runtimeShipItemID: 0,
++      shipTypeID: 0,
++      shipName: null,
+       pilotIdentityID: 0,
+       pilotActorID: null,
+       pilotName: null,
+@@ -243,11 +258,89 @@ function createContractService(options = {}) {
+         errorMsg: "INDUSTRIAL_HIRELING_ORDER_NOT_SUPPORTED_FOR_ROLE",
+       };
+     }
++    const hasAssignedSiteOverride = Object.prototype.hasOwnProperty.call(
++      input,
++      "assignedSiteID",
++    );
++    const clearsMiningAssignment = [
++      ORDER.RETURN_HOME,
++      ORDER.EMERGENCY_WITHDRAW,
++    ].includes(order);
++    const remoteSitesEnabled =
++      config.industrialHirelingsRemoteSitesEnabled === true;
++    const hasStoredSiteAssignment =
++      toPositiveInt(current.assignedSiteID, 0) > 0;
++    const preservesMiningAssignment =
++      current.role === ROLE.MINER &&
++      [ORDER.SUPPORT_MINING, ORDER.STANDBY].includes(order) &&
++      !hasAssignedSiteOverride &&
++      (remoteSitesEnabled || hasStoredSiteAssignment);
++    const requestedSiteID = clearsMiningAssignment
++      ? 0
++      : preservesMiningAssignment
++        ? toPositiveInt(current.assignedSiteID, 0)
++        : toPositiveInt(input.assignedSiteID, 0);
++    let assignedSystemID = preservesMiningAssignment
++      ? toPositiveInt(current.assignedSystemID, 0)
++      : toPositiveInt(input.assignedSystemID, 0);
++    let assignedTargetID = preservesMiningAssignment
++      ? toPositiveInt(current.assignedTargetID, requestedSiteID)
++      : toPositiveInt(input.assignedTargetID, requestedSiteID);
++    if (requestedSiteID > 0) {
++      if (!remoteSitesEnabled && !preservesMiningAssignment) {
++        return {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_REMOTE_SITES_DISABLED",
++        };
++      }
++      if (
++        current.role !== ROLE.MINER ||
++        ![ORDER.SUPPORT_MINING, ORDER.STANDBY].includes(order)
++      ) {
++        return {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_SITE_REQUIRES_MINER",
++        };
++      }
++      if (
++        remoteSitesEnabled &&
++        toPositiveInt(current.runtimeFleetID, 0) > 0 &&
++        toPositiveInt(current.assignedSiteID, 0) !== requestedSiteID
++      ) {
++        return {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_SITE_REASSIGN_REQUIRES_STAND_DOWN",
++        };
++      }
++      if (remoteSitesEnabled) {
++        const siteValidation = getSiteCatalog().validateSite(
++          requestedSiteID,
++          assignedSystemID,
++        );
++        if (!siteValidation || siteValidation.success !== true) {
++          return siteValidation || {
++            success: false,
++            errorMsg: "INDUSTRIAL_HIRELING_SITE_NOT_FOUND",
++          };
++        }
++        assignedSystemID = toPositiveInt(
++          siteValidation.data &&
++            siteValidation.data.siteDescription &&
++            siteValidation.data.siteDescription.systemID,
++          0,
++        );
++        assignedTargetID = requestedSiteID;
++      }
++    } else if (clearsMiningAssignment) {
++      assignedSystemID = 0;
++      assignedTargetID = 0;
++    }
+     const next = {
+       ...current,
+       order,
+-      assignedSystemID: toPositiveInt(input.assignedSystemID, 0),
+-      assignedTargetID: toPositiveInt(input.assignedTargetID, 0),
++      assignedSystemID,
++      assignedSiteID: requestedSiteID,
++      assignedTargetID,
+       destinationStationID: toPositiveInt(
+         input.destinationStationID,
+         toPositiveInt(current.destinationStationID, toPositiveInt(current.homeStationID, 0)),
+@@ -261,6 +354,87 @@ function createContractService(options = {}) {
+       : saved;
+   }
+ 
++  function listForAssignedSystem(assignedSystemID) {
++    const featureState = getFeatureState();
++    if (!featureState.livingUniverseEnabled || !featureState.masterEnabled) {
++      return {
++        success: true,
++        data: {
++          ...featureState,
++          contracts: [],
++        },
++      };
++    }
++    const normalizedSystemID = toPositiveInt(assignedSystemID, 0);
++    if (!normalizedSystemID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_REQUIRED" };
++    }
++    return {
++      success: true,
++      data: {
++        ...featureState,
++        contracts: getStateStore()
++          .listContracts({ states: ACTIVE_STATES })
++          .filter((contract) => (
++            toPositiveInt(contract && contract.assignedSystemID, 0) === normalizedSystemID
++          )),
++      },
++    };
++  }
++
++  function assignSite(input = {}, nowMs = Date.now()) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true
++    ) {
++      return featureDisabledResult(ROLE.MINER);
++    }
++    if (config.industrialHirelingsRemoteSitesEnabled !== true) {
++      return {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_REMOTE_SITES_DISABLED",
++      };
++    }
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const assignedSiteID = toPositiveInt(input.assignedSiteID || input.siteID, 0);
++    if (!ownerCharacterID || !contractID || !assignedSiteID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SITE_REQUIRED" };
++    }
++    const current = getStateStore().getContract(contractID);
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    if (current.role !== ROLE.MINER) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SITE_REQUIRES_MINER" };
++    }
++    if (current.state !== CONTRACT_STATE.ACTIVE) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_ACTIVE" };
++    }
++    const siteValidation = getSiteCatalog().validateSite(assignedSiteID, 0);
++    if (!siteValidation || siteValidation.success !== true) {
++      return siteValidation || {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_SITE_NOT_FOUND",
++      };
++    }
++    const systemID = toPositiveInt(
++      siteValidation.data &&
++        siteValidation.data.siteDescription &&
++        siteValidation.data.siteDescription.systemID,
++      0,
++    );
++    return issueOrder({
++      ownerCharacterID,
++      contractID,
++      order: ORDER.SUPPORT_MINING,
++      assignedSystemID: systemID,
++      assignedSiteID,
++      assignedTargetID: assignedSiteID,
++      destinationStationID: current.destinationStationID,
++    }, nowMs);
++  }
++
+   function pause(input = {}, nowMs = Date.now()) {
+     return transitionOwnedContract(input, CONTRACT_STATE.PAUSED, nowMs);
+   }
+@@ -393,6 +567,10 @@ function createContractService(options = {}) {
+         .filter(Boolean),
+       pilotIdentityID: toPositiveInt(input.pilotIdentityID, toPositiveInt(current.pilotIdentityID, 0)),
+       runtimeShipItemID: toPositiveInt(input.runtimeShipItemID, 0),
++      shipTypeID: toPositiveInt(input.shipTypeID, toPositiveInt(current.shipTypeID, 0)),
++      shipName: input.shipName === undefined
++        ? current.shipName || null
++        : String(input.shipName || "").trim() || null,
+       updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
+       revision: toPositiveInt(current.revision, 1) + 1,
+     };
+@@ -595,11 +773,13 @@ function createContractService(options = {}) {
+   }
+ 
+   return Object.freeze({
++    assignSite,
+     dismiss,
+     getFeatureState,
+     hire,
+     issueOrder,
+     listForCharacter,
++    listForAssignedSystem,
+     pause,
+     reconcileExpired,
+     recordHullLoss,
+diff --git a/server/src/services/industrialHirelings/industrialHirelingRuntime.js b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+index bfa107b..60f4f79 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingRuntime.js
++++ b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+@@ -34,6 +34,10 @@ function getDefaultIdentityService() {
+     .getDefaultIndustrialHirelingIdentityService();
+ }
+ 
++function getDefaultSiteCatalog() {
++  return require("./industrialHirelingSites").getDefaultIndustrialMiningSiteCatalog();
++}
++
+ function toPositiveInt(value, fallback = 0) {
+   const numeric = Math.trunc(Number(value) || 0);
+   return numeric > 0 ? numeric : fallback;
+@@ -47,6 +51,7 @@ function createIndustrialHirelingRuntime(options = {}) {
+   const cargoCustody = options.cargoCustody || getDefaultCargoCustodyService();
+   let physicalBudget = options.physicalBudget || null;
+   let identityService = options.identityService || null;
++  let siteCatalog = options.siteCatalog || null;
+ 
+   function getPhysicalBudget() {
+     if (!physicalBudget) physicalBudget = getDefaultPhysicalBudget();
+@@ -58,10 +63,60 @@ function createIndustrialHirelingRuntime(options = {}) {
+     return identityService;
+   }
+ 
++  function getSiteCatalog() {
++    if (!siteCatalog) siteCatalog = getDefaultSiteCatalog();
++    return siteCatalog;
++  }
++
+   function getReservationID(contract) {
+     return `${OPERATOR_KIND}:${String(contract && contract.contractID || "")}`;
+   }
+ 
++  function readPersistedContract(contract) {
++    const ownerCharacterID = toPositiveInt(contract && contract.ownerCharacterID, 0);
++    const contractID = String(contract && contract.contractID || "").trim();
++    if (
++      !ownerCharacterID ||
++      !contractID ||
++      typeof contractService.listForCharacter !== "function"
++    ) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const listed = contractService.listForCharacter(ownerCharacterID);
++    if (!listed || listed.success !== true || !listed.data) {
++      return listed || { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_READ_FAILED" };
++    }
++    const persisted = (listed.data.contracts || [])
++      .find((candidate) => String(candidate && candidate.contractID || "") === contractID) || null;
++    return persisted
++      ? { success: true, data: persisted }
++      : { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++  }
++
++  function isActiveContractOrder(contract, role, order) {
++    return Boolean(
++      contract &&
++      String(contract.state || "") === "active" &&
++      contract.role === role &&
++      contract.order === order
++    );
++  }
++
++  function buildStateChangedResult(contract) {
++    return {
++      success: true,
++      data: {
++        contract,
++        skipped: true,
++        stateChanged: true,
++        reason: "contract_state_changed",
++        message:
++          "The previous hull was lost and the contract moved to standby; " +
++          "no replacement ship was deployed.",
++      },
++    };
++  }
++
+   function reservePhysicalShip(contract, systemID) {
+     const result = getPhysicalBudget().reserve({
+       reservationID: getReservationID(contract),
+@@ -119,11 +174,35 @@ function createIndustrialHirelingRuntime(options = {}) {
+     };
+   }
+ 
+-  function resolveScene(session, contract) {
+-    const systemID = toPositiveInt(
+-      session && session._space && session._space.systemID,
+-      toPositiveInt(contract && contract.assignedSystemID, 0),
+-    );
++  function getLoadedScene(systemID) {
++    const normalizedSystemID = toPositiveInt(systemID, 0);
++    return normalizedSystemID > 0 && spaceRuntime && spaceRuntime.scenes instanceof Map
++      ? spaceRuntime.scenes.get(normalizedSystemID) || null
++      : null;
++  }
++
++  function hasObservers(scene) {
++    return Boolean(scene && scene.sessions instanceof Map && scene.sessions.size > 0);
++  }
++
++  function resolveScene(session, contract, runtimeOptions = {}) {
++    const sessionSystemID = toPositiveInt(session && session._space && session._space.systemID, 0);
++    const contractSystemID = toPositiveInt(contract && contract.assignedSystemID, 0);
++    const systemID = config.industrialHirelingsRemoteSitesEnabled === true
++      ? toPositiveInt(contractSystemID, sessionSystemID)
++      : toPositiveInt(sessionSystemID, contractSystemID);
++    const providedScene = runtimeOptions.scene &&
++      toPositiveInt(runtimeOptions.scene.systemID, 0) === systemID
++      ? runtimeOptions.scene
++      : null;
++    const persistentRemoteSite = config.industrialHirelingsRemoteSitesEnabled === true &&
++      toPositiveInt(contract && contract.assignedSiteID, 0) > 0;
++    if (persistentRemoteSite) {
++      const loadedScene = providedScene || getLoadedScene(systemID);
++      return runtimeOptions.allowUnobservedScene === true || hasObservers(loadedScene)
++        ? loadedScene
++        : null;
++    }
+     return systemID > 0 && spaceRuntime && typeof spaceRuntime.ensureScene === "function"
+       ? spaceRuntime.ensureScene(systemID)
+       : null;
+@@ -149,9 +228,27 @@ function createIndustrialHirelingRuntime(options = {}) {
+     if (!contract || !contract.contractID) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
+     }
+-    const scene = resolveScene(session, contract);
+     const ownerOptions = getOwnerOptions(contract);
+     const fleetID = toPositiveInt(contract.runtimeFleetID, 0);
++    const fleetRecord = fleetID > 0 && typeof miningOperations.getManagedMiningFleet === "function"
++      ? miningOperations.getManagedMiningFleet(fleetID, ownerOptions)
++      : null;
++    const fleetSystemID = toPositiveInt(fleetRecord && fleetRecord.systemID, 0);
++    const persistentRemoteSite = config.industrialHirelingsRemoteSitesEnabled === true &&
++      toPositiveInt(contract && contract.assignedSiteID, 0) > 0;
++    const requestedSystemID = toPositiveInt(
++      fleetSystemID,
++      toPositiveInt(contract && contract.assignedSystemID, 0),
++    );
++    const providedScene = runtimeOptions.scene &&
++      toPositiveInt(runtimeOptions.scene.systemID, 0) === requestedSystemID
++      ? runtimeOptions.scene
++      : null;
++    const scene = persistentRemoteSite
++      ? providedScene || getLoadedScene(requestedSystemID)
++      : fleetSystemID > 0 && spaceRuntime && typeof spaceRuntime.ensureScene === "function"
++        ? spaceRuntime.ensureScene(fleetSystemID)
++        : resolveScene(session, contract, runtimeOptions);
+     let settledVolumeM3 = 0;
+     if (contract.role === ROLE.HAULER) {
+       const manifest = cargoCustody.getOpenManifestForContract(contract.contractID);
+@@ -212,47 +309,100 @@ function createIndustrialHirelingRuntime(options = {}) {
+     ) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELINGS_DISABLED" };
+     }
+-    const scene = resolveScene(session, contract);
++    const assignedSiteID = config.industrialHirelingsRemoteSitesEnabled === true
++      ? toPositiveInt(contract && contract.assignedSiteID, 0)
++      : 0;
+     const playerShipID = toPositiveInt(session && session._space && session._space.shipID, 0);
+-    const centerTarget = scene && typeof scene.getEntityByID === "function"
+-      ? scene.getEntityByID(playerShipID)
++    let scene = null;
++    let centerTarget = null;
++    let miningAnchorID = playerShipID;
++    if (assignedSiteID > 0) {
++      const validation = getSiteCatalog().validateSite(
++        assignedSiteID,
++        toPositiveInt(contract && contract.assignedSystemID, 0),
++      );
++      if (!validation || validation.success !== true) {
++        return validation || {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_SITE_NOT_FOUND",
++        };
++      }
++      scene = resolveScene(session, contract, runtimeOptions);
++      if (!scene) {
++        return {
++          success: true,
++          data: {
++            contract,
++            deferred: true,
++            reason: "awaiting_observer",
++            message: "Assignment saved; the mining ship will deploy when a capsuleer enters that system.",
++          },
++        };
++      }
++      centerTarget = scene && typeof scene.getEntityByID === "function"
++        ? scene.getEntityByID(assignedSiteID)
++        : null;
++      miningAnchorID = assignedSiteID;
++      if (!scene || !centerTarget || !centerTarget.position) {
++        return {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_SITE_NOT_MATERIALIZED",
++        };
++      }
++    } else {
++      scene = resolveScene(session, contract, runtimeOptions);
++      centerTarget = scene && typeof scene.getEntityByID === "function"
++        ? scene.getEntityByID(playerShipID)
++        : null;
++      if (!scene || !centerTarget) {
++        return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
++      }
++    }
++    let currentContract = contract;
++    const priorFleetID = toPositiveInt(contract.runtimeFleetID, 0);
++    const existingFleet = priorFleetID > 0 &&
++      typeof miningOperations.getManagedMiningFleet === "function"
++      ? miningOperations.getManagedMiningFleet(priorFleetID, getOwnerOptions(contract))
+       : null;
+-    if (!scene || !centerTarget) {
+-      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
++    if (!existingFleet && priorFleetID > 0) {
++      const refreshed = readPersistedContract(contract);
++      if (!refreshed || refreshed.success !== true) return refreshed;
++      currentContract = refreshed.data;
++      if (!isActiveContractOrder(currentContract, ROLE.MINER, ORDER.SUPPORT_MINING)) {
++        return buildStateChangedResult(currentContract);
++      }
++    }
++    const ownerOptions = getOwnerOptions(currentContract);
++    if (!existingFleet && typeof miningOperations.destroyManagedMiningFleetsByOwner === "function") {
++      miningOperations.destroyManagedMiningFleetsByOwner({
++        ...ownerOptions,
++        reason: "replace_stale_runtime",
++      });
+     }
++    const reservation = reservePhysicalShip(currentContract, scene.systemID);
++    if (!reservation.success) return reservation;
+     const identityResult = getIdentityService().markInSpace(
+-      contract,
++      currentContract,
+       scene.systemID,
+       runtimeOptions.nowMs,
+     );
+-    if (!identityResult || identityResult.success !== true) return identityResult;
++    if (!identityResult || identityResult.success !== true) {
++      if (!existingFleet) releasePhysicalShip(currentContract);
++      return identityResult;
++    }
+     const identityContract = identityResult.data.contract;
+-    const ownerOptions = getOwnerOptions(identityContract);
+-    const existingFleet = toPositiveInt(contract.runtimeFleetID, 0) > 0 &&
+-      typeof miningOperations.getManagedMiningFleet === "function"
+-      ? miningOperations.getManagedMiningFleet(contract.runtimeFleetID, ownerOptions)
+-      : null;
++    const identityOwnerOptions = getOwnerOptions(identityContract);
+     if (existingFleet) {
+-      const reservation = reservePhysicalShip(identityContract, scene.systemID);
+-      if (!reservation.success) return reservation;
+       return {
+         success: true,
+         data: { contract: identityContract, reused: true, fleetRecord: existingFleet },
+       };
+     }
+-    if (typeof miningOperations.destroyManagedMiningFleetsByOwner === "function") {
+-      miningOperations.destroyManagedMiningFleetsByOwner({
+-        ...ownerOptions,
+-        reason: "replace_stale_runtime",
+-      });
+-    }
+-    const reservation = reservePhysicalShip(identityContract, scene.systemID);
+-    if (!reservation.success) return reservation;
+     const spawned = miningOperations.spawnManagedMiningFleet(scene, {
+-      ...ownerOptions,
++      ...identityOwnerOptions,
+       source: "industrial_hireling",
+       createdByCharacterID: identityContract.ownerCharacterID,
+-      targetShipID: playerShipID,
++      targetShipID: miningAnchorID,
+       centerTarget,
+       minerAmount: 1,
+       haulerAmount: 0,
+@@ -269,6 +419,7 @@ function createIndustrialHirelingRuntime(options = {}) {
+     });
+     if (!spawned || spawned.success !== true || !spawned.data || !spawned.data.fleetRecord) {
+       releasePhysicalShip(identityContract);
++      getIdentityService().markDocked(identityContract, runtimeOptions.nowMs);
+       return spawned || { success: false, errorMsg: "INDUSTRIAL_HIRELING_MINER_SPAWN_FAILED" };
+     }
+     const fleetRecord = spawned.data.fleetRecord;
+@@ -286,13 +437,16 @@ function createIndustrialHirelingRuntime(options = {}) {
+         toPositiveInt(identityContract.pilotIdentityID, 0),
+       ),
+       runtimeShipItemID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
++      shipTypeID: toPositiveInt(firstEntity && firstEntity.typeID, 0),
++      shipName: String(firstEntity && firstEntity.itemName || "").trim() || null,
+     }, runtimeOptions.nowMs);
+     if (!bound || bound.success !== true) {
+       miningOperations.destroyManagedMiningFleetsByOwner({
+-        ...ownerOptions,
++        ...identityOwnerOptions,
+         reason: "bind_failed",
+       });
+       releasePhysicalShip(identityContract);
++      getIdentityService().markDocked(identityContract, runtimeOptions.nowMs);
+       return bound || { success: false, errorMsg: "INDUSTRIAL_HIRELING_BIND_FAILED" };
+     }
+     return {
+@@ -322,18 +476,28 @@ function createIndustrialHirelingRuntime(options = {}) {
+     if (!scene || !centerTarget) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
+     }
++    let currentContract = contract;
++    const priorFleetID = toPositiveInt(contract.runtimeFleetID, 0);
++    const existingFleet = priorFleetID > 0 &&
++      typeof miningOperations.getManagedMiningFleet === "function"
++      ? miningOperations.getManagedMiningFleet(priorFleetID, getOwnerOptions(contract))
++      : null;
++    if (!existingFleet && priorFleetID > 0) {
++      const refreshed = readPersistedContract(contract);
++      if (!refreshed || refreshed.success !== true) return refreshed;
++      currentContract = refreshed.data;
++      if (!isActiveContractOrder(currentContract, ROLE.HAULER, ORDER.HAUL_OPERATION)) {
++        return buildStateChangedResult(currentContract);
++      }
++    }
+     const identityResult = getIdentityService().markInSpace(
+-      contract,
++      currentContract,
+       scene.systemID,
+       runtimeOptions.nowMs,
+     );
+     if (!identityResult || identityResult.success !== true) return identityResult;
+     const identityContract = identityResult.data.contract;
+     const ownerOptions = getOwnerOptions(identityContract);
+-    const existingFleet = toPositiveInt(contract.runtimeFleetID, 0) > 0 &&
+-      typeof miningOperations.getManagedMiningFleet === "function"
+-      ? miningOperations.getManagedMiningFleet(contract.runtimeFleetID, ownerOptions)
+-      : null;
+     if (existingFleet) {
+       const reservation = reservePhysicalShip(identityContract, scene.systemID);
+       if (!reservation.success) return reservation;
+@@ -432,6 +596,8 @@ function createIndustrialHirelingRuntime(options = {}) {
+         toPositiveInt(identityContract.pilotIdentityID, 0),
+       ),
+       runtimeShipItemID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
++      shipTypeID: toPositiveInt(firstEntity && firstEntity.typeID, 0),
++      shipName: String(firstEntity && firstEntity.itemName || "").trim() || null,
+     }, runtimeOptions.nowMs);
+     if (!bound || bound.success !== true) {
+       miningOperations.destroyManagedMiningFleetsByOwner({
+@@ -470,6 +636,246 @@ function createIndustrialHirelingRuntime(options = {}) {
+     return standDown(session, contract, runtimeOptions);
+   }
+ 
++  function isPersistentSiteMiningContract(contract) {
++    if (
++      config.industrialHirelingsRemoteSitesEnabled !== true ||
++      !contract ||
++      contract.role !== ROLE.MINER ||
++      String(contract.state || "") !== "active" ||
++      contract.order !== ORDER.SUPPORT_MINING
++    ) {
++      return false;
++    }
++    const assignedSiteID = toPositiveInt(contract.assignedSiteID, 0);
++    const assignedSystemID = toPositiveInt(contract.assignedSystemID, 0);
++    if (!assignedSiteID || !assignedSystemID) return false;
++    const validation = getSiteCatalog().validateSite(assignedSiteID, assignedSystemID);
++    return Boolean(validation && validation.success === true);
++  }
++
++  function getObservedSceneForContract(contract) {
++    const scene = getLoadedScene(toPositiveInt(contract && contract.assignedSystemID, 0));
++    return hasObservers(scene) ? scene : null;
++  }
++
++  function getReconcileBatchSize(runtimeOptions = {}) {
++    return Math.max(
++      1,
++      Math.min(
++        16,
++        toPositiveInt(
++          runtimeOptions.maxContracts,
++          toPositiveInt(config.industrialHirelingsMaxJobsPerPass, 4),
++        ),
++      ),
++    );
++  }
++
++  function reconcileForObservedScene(scene, runtimeOptions = {}) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true ||
++      config.industrialHirelingsRemoteSitesEnabled !== true
++    ) {
++      return {
++        success: true,
++        data: {
++          enabled: false,
++          totalMatchingCount: 0,
++          processedCount: 0,
++          deployedCount: 0,
++          staleCount: 0,
++          rematerializedCount: 0,
++          hasMore: false,
++        },
++      };
++    }
++    const systemID = toPositiveInt(scene && scene.systemID, 0);
++    if (!systemID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_REQUIRED" };
++    }
++    if (!hasObservers(scene)) {
++      return {
++        success: true,
++        data: {
++          enabled: true,
++          systemID,
++          totalMatchingCount: 0,
++          processedCount: 0,
++          deployedCount: 0,
++          staleCount: 0,
++          rematerializedCount: 0,
++          hasMore: false,
++          skippedReason: "scene_unobserved",
++        },
++      };
++    }
++    if (typeof contractService.listForAssignedSystem !== "function") {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_LIST_UNAVAILABLE" };
++    }
++    const listed = contractService.listForAssignedSystem(systemID);
++    if (!listed || listed.success !== true) return listed;
++    const processedContractIDs = new Set(
++      (Array.isArray(runtimeOptions.processedContractIDs)
++        ? runtimeOptions.processedContractIDs
++        : [])
++        .map((value) => String(value || "").trim())
++        .filter(Boolean),
++    );
++    const matchingContracts = (listed.data.contracts || [])
++      .filter(isPersistentSiteMiningContract)
++      .filter((contract) => !processedContractIDs.has(String(contract.contractID || "")));
++    const offset = Math.max(0, Math.trunc(Number(runtimeOptions.offset) || 0));
++    const maxContracts = getReconcileBatchSize(runtimeOptions);
++    const contracts = matchingContracts.slice(offset, offset + maxContracts);
++    let deployedCount = 0;
++    let staleCount = 0;
++    let rematerializedCount = 0;
++    const failures = [];
++    const observerSession = runtimeOptions.observerSession ||
++      (scene.sessions instanceof Map ? scene.sessions.values().next().value : null) ||
++      null;
++    for (const contract of contracts) {
++      const fleetID = toPositiveInt(contract.runtimeFleetID, 0);
++      const hasRuntimeBinding = fleetID > 0 ||
++        (Array.isArray(contract.runtimeEntityIDs) && contract.runtimeEntityIDs.length > 0);
++      const fleet = fleetID > 0 && typeof miningOperations.getManagedMiningFleet === "function"
++        ? miningOperations.getManagedMiningFleet(fleetID, getOwnerOptions(contract))
++        : null;
++      if (fleet) {
++        deployedCount += 1;
++        continue;
++      }
++      let current = contract;
++      if (hasRuntimeBinding) {
++        releasePhysicalShip(contract);
++        const cleared = clearBinding(contract, runtimeOptions.nowMs);
++        if (!cleared || cleared.success !== true) {
++          failures.push({ contractID: contract.contractID, errorMsg: cleared && cleared.errorMsg });
++          continue;
++        }
++        getIdentityService().markDocked(cleared.data, runtimeOptions.nowMs);
++        current = cleared.data;
++        staleCount += 1;
++      }
++      // getManagedMiningFleet can prune a fleet whose entities disappeared. Its
++      // cleanup callback records a hull loss, which transitions the persisted
++      // contract to standby. Re-check the freshly loaded contract before trying
++      // to replace the missing hull; otherwise reconciliation immediately
++      // resurrects a standby hireling and re-reserves its physical-ship budget.
++      if (!isPersistentSiteMiningContract(current)) {
++        continue;
++      }
++      const materialized = materializeMiner(observerSession, current, {
++        ...runtimeOptions,
++        scene,
++      });
++      if (
++        !materialized ||
++        materialized.success !== true ||
++        (materialized.data && materialized.data.deferred === true)
++      ) {
++        failures.push({
++          contractID: contract.contractID,
++          errorMsg: materialized && materialized.errorMsg ||
++            "INDUSTRIAL_HIRELING_MINER_SPAWN_FAILED",
++        });
++        continue;
++      }
++      deployedCount += 1;
++      rematerializedCount += 1;
++    }
++    const nextOffset = offset + contracts.length;
++    return {
++      success: failures.length === 0,
++      errorMsg: failures.length > 0 ? "INDUSTRIAL_HIRELING_SCENE_RECONCILE_FAILED" : null,
++      data: {
++        enabled: true,
++        systemID,
++        totalMatchingCount: matchingContracts.length,
++        processedCount: contracts.length,
++        deployedCount,
++        staleCount,
++        rematerializedCount,
++        failures,
++        processedContractIDs: contracts.map((contract) => contract.contractID),
++        nextOffset,
++        hasMore: nextOffset < matchingContracts.length,
++      },
++    };
++  }
++
++  function virtualizeForUnobservedScene(scene, runtimeOptions = {}) {
++    const systemID = toPositiveInt(scene && scene.systemID, 0);
++    if (!systemID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_REQUIRED" };
++    }
++    if (hasObservers(scene)) {
++      return {
++        success: true,
++        data: {
++          enabled: true,
++          systemID,
++          processedCount: 0,
++          virtualizedCount: 0,
++          hasMore: false,
++          skippedReason: "scene_observed",
++        },
++      };
++    }
++    if (typeof contractService.listForAssignedSystem !== "function") {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_LIST_UNAVAILABLE" };
++    }
++    const listed = contractService.listForAssignedSystem(systemID);
++    if (!listed || listed.success !== true) return listed;
++    const processedContractIDs = new Set(
++      (Array.isArray(runtimeOptions.processedContractIDs)
++        ? runtimeOptions.processedContractIDs
++        : [])
++        .map((value) => String(value || "").trim())
++        .filter(Boolean),
++    );
++    const matchingContracts = (listed.data.contracts || [])
++      .filter(isPersistentSiteMiningContract)
++      .filter((contract) => !processedContractIDs.has(String(contract.contractID || "")));
++    const offset = Math.max(0, Math.trunc(Number(runtimeOptions.offset) || 0));
++    const maxContracts = getReconcileBatchSize(runtimeOptions);
++    const contracts = matchingContracts.slice(offset, offset + maxContracts);
++    let virtualizedCount = 0;
++    const failures = [];
++    for (const contract of contracts) {
++      const hasRuntimeBinding =
++        toPositiveInt(contract.runtimeFleetID, 0) > 0 ||
++        (Array.isArray(contract.runtimeEntityIDs) && contract.runtimeEntityIDs.length > 0);
++      if (!hasRuntimeBinding) continue;
++      const result = standDown(null, contract, {
++        ...runtimeOptions,
++        scene,
++      });
++      if (!result || result.success !== true) {
++        failures.push({ contractID: contract.contractID, errorMsg: result && result.errorMsg });
++        continue;
++      }
++      virtualizedCount += 1;
++    }
++    const nextOffset = offset + contracts.length;
++    return {
++      success: failures.length === 0,
++      errorMsg: failures.length > 0 ? "INDUSTRIAL_HIRELING_SCENE_VIRTUALIZE_FAILED" : null,
++      data: {
++        enabled: true,
++        systemID,
++        totalMatchingCount: matchingContracts.length,
++        processedCount: contracts.length,
++        virtualizedCount,
++        failures,
++        processedContractIDs: contracts.map((contract) => contract.contractID),
++        nextOffset,
++        hasMore: nextOffset < matchingContracts.length,
++      },
++    };
++  }
++
+   function reconcileForSession(session, runtimeOptions = {}) {
+     if (
+       config.livingUniverseEnabled !== true ||
+@@ -477,7 +883,13 @@ function createIndustrialHirelingRuntime(options = {}) {
+     ) {
+       return {
+         success: true,
+-        data: { enabled: false, inspectedCount: 0, deployedCount: 0, staleCount: 0 },
++        data: {
++          enabled: false,
++          inspectedCount: 0,
++          deployedCount: 0,
++          staleCount: 0,
++          rematerializedCount: 0,
++        },
+       };
+     }
+     const ownerCharacterID = toPositiveInt(session && session.characterID, 0);
+@@ -493,25 +905,56 @@ function createIndustrialHirelingRuntime(options = {}) {
+     const contracts = (listed.data.contracts || []).slice(0, maxContracts);
+     let deployedCount = 0;
+     let staleCount = 0;
++    let rematerializedCount = 0;
++    let deferredCount = 0;
+     const failures = [];
+     for (const contract of contracts) {
+       const fleetID = toPositiveInt(contract.runtimeFleetID, 0);
+-      if (!fleetID) continue;
+-      const fleet = typeof miningOperations.getManagedMiningFleet === "function"
++      const hasRuntimeBinding = fleetID > 0 ||
++        (Array.isArray(contract.runtimeEntityIDs) && contract.runtimeEntityIDs.length > 0);
++      const fleet = fleetID > 0 && typeof miningOperations.getManagedMiningFleet === "function"
+         ? miningOperations.getManagedMiningFleet(fleetID, getOwnerOptions(contract))
+         : null;
+       if (fleet) {
+         deployedCount += 1;
+         continue;
+       }
+-      releasePhysicalShip(contract);
+-      const cleared = clearBinding(contract, runtimeOptions.nowMs);
+-      if (!cleared || cleared.success !== true) {
+-        failures.push({ contractID: contract.contractID, errorMsg: cleared && cleared.errorMsg });
++      let current = contract;
++      if (hasRuntimeBinding) {
++        releasePhysicalShip(contract);
++        const cleared = clearBinding(contract, runtimeOptions.nowMs);
++        if (!cleared || cleared.success !== true) {
++          failures.push({ contractID: contract.contractID, errorMsg: cleared && cleared.errorMsg });
++          continue;
++        }
++        getIdentityService().markDocked(cleared.data, runtimeOptions.nowMs);
++        current = cleared.data;
++        staleCount += 1;
++      }
++      // Fleet lookup may prune a missing fleet and move its contract to standby.
++      // Use the post-cleanup record instead of the pre-lookup snapshot.
++      if (!isPersistentSiteMiningContract(current)) {
+         continue;
+       }
+-      getIdentityService().markDocked(cleared.data, runtimeOptions.nowMs);
+-      staleCount += 1;
++      const observedScene = getObservedSceneForContract(current);
++      if (!observedScene) {
++        deferredCount += 1;
++        continue;
++      }
++      const materialized = materializeMiner(session, current, {
++        ...runtimeOptions,
++        scene: observedScene,
++      });
++      if (!materialized || materialized.success !== true) {
++        failures.push({
++          contractID: contract.contractID,
++          errorMsg: materialized && materialized.errorMsg ||
++            "INDUSTRIAL_HIRELING_MINER_SPAWN_FAILED",
++        });
++        continue;
++      }
++      deployedCount += 1;
++      rematerializedCount += 1;
+     }
+     return {
+       success: failures.length === 0,
+@@ -521,6 +964,8 @@ function createIndustrialHirelingRuntime(options = {}) {
+         inspectedCount: contracts.length,
+         deployedCount,
+         staleCount,
++        rematerializedCount,
++        deferredCount,
+         failures,
+       },
+     };
+@@ -548,8 +993,13 @@ function createIndustrialHirelingRuntime(options = {}) {
+     );
+     const contracts = (listed.data.contracts || []).slice(0, maxContracts);
+     let stoodDownCount = 0;
++    let preservedCount = 0;
+     const failures = [];
+     for (const contract of contracts) {
++      if (isPersistentSiteMiningContract(contract)) {
++        preservedCount += 1;
++        continue;
++      }
+       const hasRuntimeBinding =
+         toPositiveInt(contract.runtimeFleetID, 0) > 0 ||
+         (Array.isArray(contract.runtimeEntityIDs) && contract.runtimeEntityIDs.length > 0);
+@@ -571,6 +1021,7 @@ function createIndustrialHirelingRuntime(options = {}) {
+         enabled: true,
+         inspectedCount: contracts.length,
+         stoodDownCount,
++        preservedCount,
+         reason: String(runtimeOptions.reason || "session_detach"),
+         failures,
+       },
+@@ -583,8 +1034,10 @@ function createIndustrialHirelingRuntime(options = {}) {
+     handleEmployerSessionDetaching,
+     materializeHauler,
+     materializeMiner,
++    reconcileForObservedScene,
+     reconcileForSession,
+     standDown,
++    virtualizeForUnobservedScene,
+   });
+ }
+ 
+diff --git a/server/src/services/industrialHirelings/industrialHirelingSceneLifecycle.js b/server/src/services/industrialHirelings/industrialHirelingSceneLifecycle.js
+new file mode 100644
+index 0000000..78a0bb9
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingSceneLifecycle.js
+@@ -0,0 +1,178 @@
++"use strict";
++
++const path = require("path");
++const log = require(path.join(__dirname, "../../utils/logger"));
++
++const pendingObservedSystems = new Map();
++const pendingUnobservedSystems = new Map();
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function hasObservers(scene) {
++  return Boolean(scene && scene.sessions instanceof Map && scene.sessions.size > 0);
++}
++
++function getHirelingRuntime(options = {}) {
++  if (options.hirelingRuntime) return options.hirelingRuntime;
++  return require("./industrialHirelingRuntime").getDefaultIndustrialHirelingRuntime();
++}
++
++function getScheduler(options = {}) {
++  return typeof options.schedule === "function" ? options.schedule : setImmediate;
++}
++
++function scheduleBatches(scene, observerSession, mode, options = {}) {
++  const systemID = toPositiveInt(scene && scene.systemID, 0);
++  if (!systemID) {
++    return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SYSTEM_REQUIRED" };
++  }
++  const pendingMap = mode === "observed" ? pendingObservedSystems : pendingUnobservedSystems;
++  const oppositeMap = mode === "observed" ? pendingUnobservedSystems : pendingObservedSystems;
++  oppositeMap.delete(systemID);
++  if (pendingMap.has(systemID)) {
++    return {
++      success: true,
++      data: { systemID, mode, scheduled: true, alreadyScheduled: true },
++    };
++  }
++
++  const token = {};
++  pendingMap.set(systemID, token);
++  const schedule = getScheduler(options);
++  const maxContracts = Math.max(
++    1,
++    Math.min(16, toPositiveInt(options.maxContracts, 1)),
++  );
++  let hirelingRuntime = null;
++  let offset = 0;
++  const processedContractIDs = new Set();
++
++  function finish() {
++    if (pendingMap.get(systemID) === token) pendingMap.delete(systemID);
++  }
++
++  function runBatch() {
++    if (pendingMap.get(systemID) !== token) return;
++    const stillObserved = hasObservers(scene);
++    if ((mode === "observed" && !stillObserved) || (mode === "unobserved" && stillObserved)) {
++      finish();
++      return;
++    }
++    try {
++      if (!hirelingRuntime) hirelingRuntime = getHirelingRuntime(options);
++      const method = mode === "observed"
++        ? hirelingRuntime.reconcileForObservedScene
++        : hirelingRuntime.virtualizeForUnobservedScene;
++      if (typeof method !== "function") {
++        finish();
++        log.warn(`[IndustrialHirelings] ${mode} scene lifecycle is unavailable for system=${systemID}`);
++        return;
++      }
++      const result = method.call(hirelingRuntime, scene, {
++        observerSession,
++        offset,
++        processedContractIDs: [...processedContractIDs],
++        maxContracts,
++        nowMs: options.nowMs,
++      });
++      const data = result && result.data || {};
++      if (result && result.success === false) {
++        log.warn(
++          `[IndustrialHirelings] ${mode} scene reconcile reported failures for ` +
++          `system=${systemID}: ${result.errorMsg || "UNKNOWN_ERROR"}`,
++        );
++      }
++      if (data.hasMore === true) {
++        const reportedContractIDs = (Array.isArray(data.processedContractIDs)
++          ? data.processedContractIDs
++          : [])
++          .map((value) => String(value || "").trim())
++          .filter(Boolean);
++        if (reportedContractIDs.length > 0) {
++          let madeProgress = false;
++          for (const contractID of reportedContractIDs) {
++            if (processedContractIDs.has(contractID)) continue;
++            processedContractIDs.add(contractID);
++            madeProgress = true;
++          }
++          if (!madeProgress) {
++            finish();
++            log.warn(
++              `[IndustrialHirelings] ${mode} scene lifecycle stopped after a no-progress batch for ` +
++              `system=${systemID}`,
++            );
++            return;
++          }
++          // Re-query from the head after excluding stable IDs. This avoids
++          // skipping the next contract when an earlier one leaves eligibility.
++          offset = 0;
++        } else {
++          // Compatibility path for alternate runtimes that still expose only a
++          // numeric cursor.
++          offset = Math.max(offset + 1, Math.trunc(Number(data.nextOffset) || 0));
++        }
++        schedule(runBatch);
++        return;
++      }
++      finish();
++    } catch (error) {
++      finish();
++      log.warn(
++        `[IndustrialHirelings] ${mode} scene lifecycle failed for ` +
++        `system=${systemID}: ${error.message}`,
++      );
++    }
++  }
++
++  schedule(runBatch);
++  return {
++    success: true,
++    data: { systemID, mode, scheduled: true, alreadyScheduled: false },
++  };
++}
++
++function handleSceneObserved(scene, observerSession, options = {}) {
++  if (!hasObservers(scene)) {
++    return {
++      success: true,
++      data: {
++        systemID: toPositiveInt(scene && scene.systemID, 0),
++        mode: "observed",
++        scheduled: false,
++        skippedReason: "scene_unobserved",
++      },
++    };
++  }
++  return scheduleBatches(scene, observerSession, "observed", options);
++}
++
++function handleSceneUnobserved(scene, options = {}) {
++  if (hasObservers(scene)) {
++    return {
++      success: true,
++      data: {
++        systemID: toPositiveInt(scene && scene.systemID, 0),
++        mode: "unobserved",
++        scheduled: false,
++        skippedReason: "scene_observed",
++      },
++    };
++  }
++  return scheduleBatches(scene, null, "unobserved", options);
++}
++
++module.exports = {
++  handleSceneObserved,
++  handleSceneUnobserved,
++  _testing: {
++    pendingObservedSystems,
++    pendingUnobservedSystems,
++    reset() {
++      pendingObservedSystems.clear();
++      pendingUnobservedSystems.clear();
++    },
++  },
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingSites.js b/server/src/services/industrialHirelings/industrialHirelingSites.js
+new file mode 100644
+index 0000000..878c8c0
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingSites.js
+@@ -0,0 +1,199 @@
++"use strict";
++
++const path = require("path");
++
++function getDefaultWorldData() {
++  return require(path.join(__dirname, "../../space/worldData"));
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function toFiniteNumberOrNull(value) {
++  const numeric = Number(value);
++  return Number.isFinite(numeric) ? numeric : null;
++}
++
++function createIndustrialMiningSiteCatalog(options = {}) {
++  const worldData = options.worldData || getDefaultWorldData();
++
++  function getSystem(systemIDArg) {
++    const systemID = toPositiveInt(systemIDArg, 0);
++    if (!systemID || typeof worldData.getSolarSystemByID !== "function") {
++      return null;
++    }
++    return worldData.getSolarSystemByID(systemID) || null;
++  }
++
++  function getSite(siteIDArg) {
++    const siteID = toPositiveInt(siteIDArg, 0);
++    if (!siteID || typeof worldData.getAsteroidBeltByID !== "function") {
++      return null;
++    }
++    const belt = worldData.getAsteroidBeltByID(siteID) || null;
++    const systemID = toPositiveInt(belt && belt.solarSystemID, 0);
++    return belt && systemID && getSystem(systemID)
++      ? belt
++      : null;
++  }
++
++  function describeSite(siteArg) {
++    const site = siteArg && typeof siteArg === "object" ? siteArg : getSite(siteArg);
++    const siteID = toPositiveInt(site && site.itemID, 0);
++    const systemID = toPositiveInt(site && site.solarSystemID, 0);
++    if (!siteID || !systemID) return null;
++    return {
++      siteID,
++      siteName: String(site.itemName || `Asteroid Belt ${siteID}`),
++      siteType: "asteroid_belt",
++      systemID,
++    };
++  }
++
++  function describeSystem(systemArg) {
++    const system = systemArg && typeof systemArg === "object" ? systemArg : getSystem(systemArg);
++    const systemID = toPositiveInt(system && system.solarSystemID, 0);
++    if (!systemID) return null;
++    return {
++      systemID,
++      systemName: String(system.solarSystemName || `System ${systemID}`),
++      securityStatus: toFiniteNumberOrNull(system.security ?? system.securityStatus),
++      securityClass: String(system.securityClass || "").trim() || null,
++    };
++  }
++
++  function listSitesForSystem(systemIDArg) {
++    const systemID = toPositiveInt(systemIDArg, 0);
++    if (
++      !systemID ||
++      !getSystem(systemID) ||
++      typeof worldData.getAsteroidBeltsForSystem !== "function"
++    ) {
++      return [];
++    }
++    return worldData.getAsteroidBeltsForSystem(systemID)
++      .map(describeSite)
++      .filter(Boolean)
++      .sort((left, right) => left.siteID - right.siteID);
++  }
++
++  function surveySystems(systemIDsArg = [], surveyOptions = {}) {
++    const assignedSiteIDs = new Set(
++      (Array.isArray(surveyOptions.assignedSiteIDs) ? surveyOptions.assignedSiteIDs : [])
++        .map((value) => toPositiveInt(value, 0))
++        .filter(Boolean),
++    );
++    const assignedContractIDsBySiteID = new Map();
++    const suppliedAssignments = surveyOptions.assignedContractIDsBySiteID;
++    if (suppliedAssignments && typeof suppliedAssignments === "object") {
++      const entries = suppliedAssignments instanceof Map
++        ? [...suppliedAssignments.entries()]
++        : Object.entries(suppliedAssignments);
++      for (const [siteIDArg, contractIDsArg] of entries) {
++        const siteID = toPositiveInt(siteIDArg, 0);
++        if (!siteID) continue;
++        const contractIDs = [...new Set(
++          (Array.isArray(contractIDsArg) ? contractIDsArg : [contractIDsArg])
++            .map((value) => String(value || "").trim())
++            .filter(Boolean),
++        )].sort();
++        if (contractIDs.length > 0) {
++          assignedSiteIDs.add(siteID);
++          assignedContractIDsBySiteID.set(siteID, contractIDs);
++        }
++      }
++    }
++    const systemIDs = [...new Set(
++      (Array.isArray(systemIDsArg) ? systemIDsArg : [])
++        .map((value) => toPositiveInt(value, 0))
++        .filter(Boolean),
++    )].sort((left, right) => left - right);
++    return systemIDs
++      .map((systemID) => {
++        const described = describeSystem(systemID);
++        if (!described) return null;
++        return {
++          ...described,
++          sites: listSitesForSystem(systemID).map((site) => {
++            const assignedContractIDs = assignedContractIDsBySiteID.get(site.siteID) || [];
++            const availability = assignedSiteIDs.has(site.siteID) ? "assigned" : "available";
++            return {
++              ...site,
++              status: availability,
++              availability,
++              assignedContractID: assignedContractIDs[0] || null,
++              assignedContractIDs,
++            };
++          }),
++        };
++      })
++      .filter(Boolean);
++  }
++
++  function validateSite(siteIDArg, expectedSystemIDArg = 0) {
++    const siteID = toPositiveInt(siteIDArg, 0);
++    const expectedSystemID = toPositiveInt(expectedSystemIDArg, 0);
++    const site = getSite(siteID);
++    if (!site) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_SITE_NOT_FOUND" };
++    }
++    const systemID = toPositiveInt(site.solarSystemID, 0);
++    if (expectedSystemID > 0 && expectedSystemID !== systemID) {
++      return {
++        success: false,
++        errorMsg: "INDUSTRIAL_HIRELING_SITE_SYSTEM_MISMATCH",
++      };
++    }
++    return {
++      success: true,
++      data: {
++        site,
++        siteDescription: describeSite(site),
++        system: getSystem(systemID),
++        systemDescription: describeSystem(systemID),
++      },
++    };
++  }
++
++  function getSystemIDForLocation(locationIDArg) {
++    const locationID = toPositiveInt(locationIDArg, 0);
++    if (!locationID) return 0;
++    const station = typeof worldData.getStationByID === "function"
++      ? worldData.getStationByID(locationID) || null
++      : null;
++    if (station) return toPositiveInt(station.solarSystemID, 0);
++    const structure = typeof worldData.getStructureByID === "function"
++      ? worldData.getStructureByID(locationID) || null
++      : null;
++    return toPositiveInt(
++      structure && (structure.solarSystemID || structure.systemID),
++      0,
++    );
++  }
++
++  return Object.freeze({
++    describeSite,
++    describeSystem,
++    getSite,
++    getSystem,
++    getSystemIDForLocation,
++    listSitesForSystem,
++    surveySystems,
++    validateSite,
++  });
++}
++
++let defaultCatalog = null;
++function getDefaultIndustrialMiningSiteCatalog() {
++  if (!defaultCatalog) {
++    defaultCatalog = createIndustrialMiningSiteCatalog();
++  }
++  return defaultCatalog;
++}
++
++module.exports = {
++  createIndustrialMiningSiteCatalog,
++  getDefaultIndustrialMiningSiteCatalog,
++};
+diff --git a/server/src/services/mining/miningNpcOperations.js b/server/src/services/mining/miningNpcOperations.js
+index 71a404d..4f6b02e 100644
+--- a/server/src/services/mining/miningNpcOperations.js
++++ b/server/src/services/mining/miningNpcOperations.js
+@@ -12,6 +12,9 @@ const {
+ const {
+   resolveNpcSpawnGroup,
+ } = require(path.join(__dirname, "../../space/npc/npcData"));
++const {
++  buildDefinitionsForSpawnGroup,
++} = require(path.join(__dirname, "../../space/npc/npcSelection"));
+ const {
+   getEffectTypeRecord,
+   getTypeEffectRecords,
+@@ -1721,9 +1724,9 @@ function createMiningJetcan(scene, fleetRecord, minerEntity, now) {
+   if (!containerLookup || !containerLookup.success || !containerLookup.match) {
+     return null;
+   }
+-  const ownerID = toInt(
++  const ownerID = normalizePositiveInteger(
+     fleetRecord && fleetRecord.cargoOwnerID,
+-    toInt(minerEntity.ownerID ?? minerEntity.corporationID ?? minerEntity.pilotCharacterID, 0),
++    normalizePositiveInteger(minerEntity.ownerID ?? minerEntity.corporationID ?? minerEntity.pilotCharacterID, 0),
+   );
+   if (ownerID <= 0) {
+     return null;
+@@ -1741,9 +1744,9 @@ function createMiningJetcan(scene, fleetRecord, minerEntity, now) {
+     z: toFiniteNumber(minerEntity.position && minerEntity.position.z, 0) +
+       (direction.z * jettisonDistanceMeters),
+   };
+-  const corporationID = toInt(
++  const corporationID = normalizePositiveInteger(
+     fleetRecord && fleetRecord.cargoCorporationID,
+-    toInt(minerEntity.corporationID, 0),
++    normalizePositiveInteger(minerEntity.corporationID, 0),
+   );
+   const itemName = `${String(
+     fleetRecord && fleetRecord.jetcanNamePrefix || minerEntity.itemName || "Mining Fleet",
+@@ -1872,9 +1875,9 @@ function routeMinerCargoToJetcans(scene, fleetRecord, minerEntity, now) {
+         continue;
+       }
+       const grantResult = grantItemToOwnerLocation(
+-        toInt(
++        normalizePositiveInteger(
+           fleetRecord && fleetRecord.cargoOwnerID,
+-          toInt(minerEntity.ownerID, 0),
++          normalizePositiveInteger(minerEntity.ownerID, 0),
+         ),
+         jetcanRecord.containerID,
+         0,
+@@ -2379,8 +2382,47 @@ function buildSpawnResultEntityIDs(spawnResult) {
+   );
+ }
+ 
++function buildCappedGroupProfilePlan(groupResolution, amount, physicalShipLimit) {
++  const limit = Math.max(0, toInt(physicalShipLimit, 0));
++  if (limit <= 0) {
++    return null;
++  }
++  const profileIDs = [];
++  for (let iteration = 0; iteration < Math.max(1, toInt(amount, 1)); iteration += 1) {
++    const definitionPlan = buildDefinitionsForSpawnGroup(
++      groupResolution && groupResolution.data,
++      { entityType: "npc" },
++    );
++    if (!definitionPlan || definitionPlan.success !== true || !definitionPlan.data) {
++      return definitionPlan || {
++        success: false,
++        errorMsg: "NPC_GROUP_SPAWN_PLAN_FAILED",
++      };
++    }
++    for (const definition of definitionPlan.data.definitions || []) {
++      const profileID = String(
++        definition && definition.profile && definition.profile.profileID || "",
++      ).trim();
++      if (!profileID) {
++        return {
++          success: false,
++          errorMsg: "NPC_DEFINITION_INCOMPLETE",
++        };
++      }
++      profileIDs.push(profileID);
++      if (profileIDs.length >= limit) {
++        return { success: true, data: { profileIDs } };
++      }
++    }
++  }
++  return profileIDs.length > 0
++    ? { success: true, data: { profileIDs } }
++    : { success: false, errorMsg: "NPC_GROUP_SPAWN_PLAN_EMPTY" };
++}
++
+ function spawnFleetWing(systemID, centerTarget, options = {}) {
+   const amount = Math.max(1, toInt(options.amount, 1));
++  const physicalShipLimit = Math.max(0, toInt(options.physicalShipLimit, 0));
+   const profileQuery = String(options.profileQuery || "").trim();
+   const originAnchor = options.originAnchor || null;
+   const sharedSpawnOptions = {
+@@ -2407,31 +2449,75 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+   if (groupResolution.success && groupResolution.data) {
+     const spawned = [];
+     let partialFailure = null;
+-    for (let iteration = 0; iteration < amount; iteration += 1) {
+-      const groupSpawnResult = npcService.spawnNpcGroupInSystem(systemID, {
+-        ...sharedSpawnOptions,
+-        spawnGroupQuery: profileQuery,
+-        entityType: "npc",
+-      });
+-      if (
+-        !groupSpawnResult.success ||
+-        !groupSpawnResult.data ||
+-        !Array.isArray(groupSpawnResult.data.spawned) ||
+-        groupSpawnResult.data.spawned.length <= 0
+-      ) {
+-        if (spawned.length <= 0) {
+-          return groupSpawnResult;
++    const cappedProfilePlan = buildCappedGroupProfilePlan(
++      groupResolution,
++      amount,
++      physicalShipLimit,
++    );
++    if (cappedProfilePlan) {
++      // A native group call materializes every configured entry at once. Spawn
++      // the capped profile plan directly so managed fleets never temporarily
++      // exceed their reserved physical-ship budget.
++      if (cappedProfilePlan.success !== true || !cappedProfilePlan.data) {
++        return cappedProfilePlan;
++      }
++      const cappedProfileIDs = cappedProfilePlan.data.profileIDs || [];
++      for (let index = 0; index < cappedProfileIDs.length; index += 1) {
++        const profileSpawnResult = npcService.spawnNpcBatchInSystem(systemID, {
++          ...sharedSpawnOptions,
++          profileQuery: cappedProfileIDs[index],
++          amount: 1,
++        });
++        if (
++          !profileSpawnResult.success ||
++          !profileSpawnResult.data ||
++          !Array.isArray(profileSpawnResult.data.spawned) ||
++          profileSpawnResult.data.spawned.length <= 0
++        ) {
++          if (spawned.length <= 0) {
++            return profileSpawnResult;
++          }
++          partialFailure = {
++            failedAt: index + 1,
++            errorMsg: profileSpawnResult.errorMsg || "NPC_PROFILE_SPAWN_FAILED",
++          };
++          break;
++        }
++        spawned.push(...profileSpawnResult.data.spawned);
++        if (profileSpawnResult.data.partialFailure) {
++          partialFailure = profileSpawnResult.data.partialFailure;
++          break;
+         }
+-        partialFailure = {
+-          failedAt: iteration + 1,
+-          errorMsg: groupSpawnResult.errorMsg || "NPC_GROUP_SPAWN_FAILED",
+-        };
+-        break;
+       }
+-      spawned.push(...groupSpawnResult.data.spawned);
+-      if (groupSpawnResult.data.partialFailure) {
+-        partialFailure = groupSpawnResult.data.partialFailure;
+-        break;
++    } else {
++      // Uncapped/ambient fleets retain the native meaning of amount: one full
++      // configured spawn group per iteration.
++      for (let iteration = 0; iteration < amount; iteration += 1) {
++        const groupSpawnResult = npcService.spawnNpcGroupInSystem(systemID, {
++          ...sharedSpawnOptions,
++          spawnGroupQuery: profileQuery,
++          entityType: "npc",
++        });
++        if (
++          !groupSpawnResult.success ||
++          !groupSpawnResult.data ||
++          !Array.isArray(groupSpawnResult.data.spawned) ||
++          groupSpawnResult.data.spawned.length <= 0
++        ) {
++          if (spawned.length <= 0) {
++            return groupSpawnResult;
++          }
++          partialFailure = {
++            failedAt: iteration + 1,
++            errorMsg: groupSpawnResult.errorMsg || "NPC_GROUP_SPAWN_FAILED",
++          };
++          break;
++        }
++        spawned.push(...groupSpawnResult.data.spawned);
++        if (groupSpawnResult.data.partialFailure) {
++          partialFailure = groupSpawnResult.data.partialFailure;
++          break;
++        }
+       }
+     }
+     spawnResult = {
+@@ -2441,6 +2527,7 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+         selectionID: groupResolution.data.spawnGroupID,
+         selectionName: groupResolution.data.name || groupResolution.data.spawnGroupID,
+         requestedAmount: amount,
++        physicalShipLimit,
+         spawned,
+         partialFailure,
+       },
+@@ -2450,7 +2537,7 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+     spawnResult = npcService.spawnNpcBatchInSystem(systemID, {
+       ...sharedSpawnOptions,
+       profileQuery,
+-      amount,
++      amount: physicalShipLimit > 0 ? Math.min(amount, physicalShipLimit) : amount,
+     });
+   }
+   if (!spawnResult.success || !spawnResult.data || !Array.isArray(spawnResult.data.spawned) || spawnResult.data.spawned.length <= 0) {
+@@ -2490,6 +2577,13 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+       groupWake: true,
+     });
+     if (!warpResult.success) {
++      // The caller only receives a failed warp result, so it cannot otherwise
++      // discover or clean up the entities that were already spawned.
++      for (const entityID of buildSpawnResultEntityIDs(spawnResult)) {
++        npcService.destroyNpcControllerByEntityID(entityID, {
++          removeContents: true,
++        });
++      }
+       return warpResult;
+     }
+   }
+@@ -2516,6 +2610,7 @@ function spawnMiningFleetInternal(scene, options = {}) {
+   }
+ 
+   const originAnchor = options.originAnchor || buildOffgridOriginAnchor(scene, centerTarget);
++  const physicalShipLimit = Math.max(0, toInt(options.physicalShipLimit, 0));
+   const resolvedMinerQuery = resolveMiningFleetQuery(
+     scene,
+     options.minerQuery,
+@@ -2538,6 +2633,7 @@ function spawnMiningFleetInternal(scene, options = {}) {
+       DEFAULT_MINING_WARP_LANDING_RADIUS_METERS,
+     ),
+     operatorKind: options.operatorKind,
++    physicalShipLimit,
+   });
+   if (!minerSpawnResult.success || !minerSpawnResult.data) {
+     return minerSpawnResult;
+@@ -2550,20 +2646,27 @@ function spawnMiningFleetInternal(scene, options = {}) {
+       toInt(config.miningNpcHaulerDefaultCount, DEFAULT_MINING_HAULER_COUNT),
+     ),
+   );
++  const minerEntityCount = buildSpawnResultEntityIDs(minerSpawnResult).length;
++  const remainingPhysicalShipLimit = physicalShipLimit > 0
++    ? Math.max(0, physicalShipLimit - minerEntityCount)
++    : 0;
+   let haulerSpawnResult = null;
+-  if (haulerAmount > 0) {
++  if (haulerAmount > 0 && (physicalShipLimit <= 0 || remainingPhysicalShipLimit > 0)) {
+     const resolvedHaulerQuery = resolveMiningHaulerQuery(
+       scene,
+       options.haulerQuery,
+       systemID,
+     );
+     haulerSpawnResult = spawnFleetWing(systemID, originAnchor, {
+-      amount: haulerAmount,
++      amount: physicalShipLimit > 0
++        ? Math.min(haulerAmount, remainingPhysicalShipLimit)
++        : haulerAmount,
+       profileQuery: resolvedHaulerQuery,
+       preferredTargetID: 0,
+       originAnchor,
+       warpIn: false,
+       operatorKind: options.operatorKind,
++      physicalShipLimit: remainingPhysicalShipLimit,
+     });
+     if (!haulerSpawnResult.success || !haulerSpawnResult.data) {
+       const minerEntityIDs = buildSpawnResultEntityIDs(minerSpawnResult);
+@@ -2746,6 +2849,7 @@ function spawnResponseWingForFleet(scene, fleetRecord, aggressorEntity, response
+       config.miningNpcFleetLandingRadiusMeters,
+       DEFAULT_MINING_WARP_LANDING_RADIUS_METERS,
+     ),
++    physicalShipLimit: physicalShipLimit > 0 ? remainingPhysicalSlots : 0,
+   });
+   if (!spawnResult.success || !spawnResult.data) {
+     return spawnResult;
+@@ -2896,6 +3000,7 @@ function spawnManagedMiningHauler(scene, options = {}) {
+       DEFAULT_MINING_WARP_LANDING_RADIUS_METERS,
+     ),
+     operatorKind,
++    physicalShipLimit: Math.max(0, toInt(options.physicalShipLimit, 0)),
+   });
+   if (!spawnResult.success || !spawnResult.data) {
+     return spawnResult;
+@@ -4124,6 +4229,8 @@ module.exports = {
+   handleMiningFleetHaulCommand,
+   tickScene,
+   _testing: {
++    buildCappedGroupProfilePlan,
++    spawnFleetWing,
+     createMiningFleetRecord,
+     getSecurityBandForSystemID,
+     resolveMiningFleetQuery,
+diff --git a/server/src/services/xCommand/xCommandIndustrialAdapter.js b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+index 7f63dbb..da24f15 100644
+--- a/server/src/services/xCommand/xCommandIndustrialAdapter.js
++++ b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+@@ -6,6 +6,12 @@ const sessionRegistry = require(path.join(__dirname, "../chat/sessionRegistry"))
+ const {
+   getDefaultContractService,
+ } = require(path.join(__dirname, "../industrialHirelings/industrialHirelingContracts"));
++const {
++  getDefaultIndustrialHirelingRuntime,
++} = require(path.join(__dirname, "../industrialHirelings/industrialHirelingRuntime"));
++const {
++  getDefaultIndustrialMiningSiteCatalog,
++} = require(path.join(__dirname, "../industrialHirelings/industrialHirelingSites"));
+ const {
+   executeIndustrialHirelingCommand,
+ } = require(path.join(__dirname, "../industrialHirelings/industrialHirelingCommand"));
+@@ -34,19 +40,59 @@ function getCharacterSession(characterID) {
+   return sessionRegistry.findSessionByCharacterID(toPositiveInt(characterID, 0));
+ }
+ 
+-function sanitizeContract(contract) {
++function resolveContractPhase(contract) {
++  const state = String(contract && contract.state || "").trim().toLowerCase();
++  const order = String(contract && contract.order || "").trim().toLowerCase();
++  const role = String(contract && contract.role || "").trim().toLowerCase();
++  const cargoStatus = String(contract && contract.cargoStatus || "").trim().toLowerCase();
++  if (state && state !== "active") return state;
++  if (["reserved", "collecting", "in_transit", "recovery_required"].includes(cargoStatus)) {
++    return cargoStatus;
++  }
++  if (toPositiveInt(contract && contract.runtimeFleetID, 0) > 0) {
++    return role === "miner" ? "mining" : "collecting";
++  }
++  if (order === "support_mining" || order === "haul_operation") {
++    return "awaiting_deployment";
++  }
++  if (order === "return_home") return "returning_home";
++  if (order === "emergency_withdraw") return "withdrawing";
++  return "standby";
++}
++
++function sanitizeContract(contract, options = {}) {
++  const siteCatalog = options.siteCatalog || getDefaultIndustrialMiningSiteCatalog();
++  const assignedSiteID = toPositiveInt(contract.assignedSiteID, 0);
++  const assignedSystemID = toPositiveInt(contract.assignedSystemID, 0);
++  const siteDescription = assignedSiteID > 0
++    ? siteCatalog.describeSite(assignedSiteID)
++    : null;
++  const systemDescription = assignedSystemID > 0
++    ? siteCatalog.describeSystem(assignedSystemID)
++    : null;
++  const serial = toPositiveInt(contract.serial, 0);
++  const role = String(contract.role || "");
++  const pilotName = String(contract.pilotName || contract.identityName || "").trim();
++  const displayName = pilotName ||
++    `${role === "miner" ? "Miner" : role === "hauler" ? "Hauler" : "Industrial"} Contract${serial > 0 ? ` #${serial}` : ""}`;
+   return {
+     contractID: String(contract.contractID || ""),
+-    serial: toPositiveInt(contract.serial, 0),
+-    role: String(contract.role || ""),
++    serial,
++    role,
+     state: String(contract.state || ""),
+     order: String(contract.order || ""),
+-    pilotName: String(contract.pilotName || contract.identityName || "Contract crew"),
++    displayName,
++    contractName: displayName,
++    phase: resolveContractPhase(contract),
++    pilotName,
+     shipName: String(contract.shipName || ""),
+     shipTypeID: toPositiveInt(contract.shipTypeID, 0),
+     homeStationID: toPositiveInt(contract.homeStationID, 0),
+     destinationStationID: toPositiveInt(contract.destinationStationID, 0),
+-    assignedSystemID: toPositiveInt(contract.assignedSystemID, 0),
++    assignedSystemID,
++    assignedSystemName: String(systemDescription && systemDescription.systemName || ""),
++    assignedSiteID,
++    assignedSiteName: String(siteDescription && siteDescription.siteName || ""),
+     assignedTargetID: toPositiveInt(contract.assignedTargetID, 0),
+     runtimeFleetID: toPositiveInt(contract.runtimeFleetID, 0),
+     runtimeShipItemID: toPositiveInt(contract.runtimeShipItemID, 0),
+@@ -58,32 +104,83 @@ function sanitizeContract(contract) {
+   };
+ }
+ 
+-function listForCharacter(characterID) {
++function buildOperationalSystems(contractsArg, locationArg, siteCatalogArg) {
++  const contracts = Array.isArray(contractsArg) ? contractsArg : [];
++  const location = locationArg && typeof locationArg === "object" ? locationArg : {};
++  const siteCatalog = siteCatalogArg || getDefaultIndustrialMiningSiteCatalog();
++  const systemIDs = new Set();
++  const currentSystemID = toPositiveInt(location.solarSystemID, 0);
++  if (currentSystemID > 0) systemIDs.add(currentSystemID);
++  const assignedContractIDsBySiteID = new Map();
++  for (const contract of contracts) {
++    const assignedSystemID = toPositiveInt(contract && contract.assignedSystemID, 0);
++    if (assignedSystemID > 0) systemIDs.add(assignedSystemID);
++    for (const locationID of [
++      contract && contract.homeStationID,
++      contract && contract.destinationStationID,
++    ]) {
++      const stationSystemID = siteCatalog.getSystemIDForLocation(locationID);
++      if (stationSystemID > 0) systemIDs.add(stationSystemID);
++    }
++    const assignedSiteID = toPositiveInt(contract && contract.assignedSiteID, 0);
++    const contractID = String(contract && contract.contractID || "").trim();
++    if (assignedSiteID > 0 && contractID) {
++      if (!assignedContractIDsBySiteID.has(assignedSiteID)) {
++        assignedContractIDsBySiteID.set(assignedSiteID, []);
++      }
++      assignedContractIDsBySiteID.get(assignedSiteID).push(contractID);
++    }
++  }
++  return siteCatalog.surveySystems([...systemIDs], { assignedContractIDsBySiteID });
++}
++
++function listForCharacter(characterID, options = {}) {
++  const activeConfig = options.config || config;
++  const session = options.session || getCharacterSession(characterID);
+   if (
+-    config.xCommandIndustrialEnabled === false ||
+-    config.livingUniverseEnabled !== true ||
+-    config.industrialHirelingsEnabled !== true
++    activeConfig.xCommandIndustrialEnabled === false ||
++    activeConfig.livingUniverseEnabled !== true ||
++    activeConfig.industrialHirelingsEnabled !== true
+   ) {
+     return {
+       success: true,
+       data: {
+         enabled: false,
+         contracts: [],
+-        location: getSessionLocation(getCharacterSession(characterID)),
++        systems: [],
++        location: getSessionLocation(session),
+       },
+     };
+   }
+-  const service = getDefaultContractService();
++  const service = options.contractService || getDefaultContractService();
++  const siteCatalog = options.siteCatalog || getDefaultIndustrialMiningSiteCatalog();
++  let reconciliation = null;
++  if (session && options.reconcileRuntime !== false) {
++    const runtime = options.hirelingRuntime || getDefaultIndustrialHirelingRuntime();
++    if (runtime && typeof runtime.reconcileForSession === "function") {
++      reconciliation = runtime.reconcileForSession(session, { nowMs: options.nowMs });
++    }
++  }
+   const listed = service.listForCharacter(toPositiveInt(characterID, 0));
+   if (!listed || listed.success !== true) {
+     return listed || { success: false, errorMsg: "X_COMMAND_INDUSTRIAL_LIST_FAILED" };
+   }
++  const contracts = listed.data.contracts || [];
++  const location = getSessionLocation(session);
+   return {
+     success: true,
+     data: {
+       enabled: listed.data.enabled === true,
+-      contracts: (listed.data.contracts || []).map(sanitizeContract),
+-      location: getSessionLocation(getCharacterSession(characterID)),
++      contracts: contracts.map((contract) => sanitizeContract(contract, { siteCatalog })),
++      systems: activeConfig.industrialHirelingsRemoteSitesEnabled === true
++        ? buildOperationalSystems(contracts, location, siteCatalog)
++        : [],
++      location,
++      reconciliation: reconciliation && reconciliation.success === true
++        ? reconciliation.data || null
++        : reconciliation
++          ? { errorMsg: String(reconciliation.errorMsg || "INDUSTRIAL_HIRELING_RECONCILE_FAILED") }
++          : null,
+     },
+   };
+ }
+@@ -95,12 +192,12 @@ const SIMPLE_ACTIONS = Object.freeze({
+ });
+ const ORDERS = new Set(["mine", "haul", "standby", "home", "withdraw"]);
+ 
+-function runCommand(characterID, commandText) {
+-  const session = getCharacterSession(characterID);
++function runCommand(characterID, commandText, options = {}) {
++  const session = options.session || getCharacterSession(characterID);
+   if (!session) {
+     return { success: false, errorMsg: "X_COMMAND_CHARACTER_OFFLINE", message: "Log this character into EveJS before issuing an order." };
+   }
+-  const result = executeIndustrialHirelingCommand(session, commandText);
++  const result = executeIndustrialHirelingCommand(session, commandText, options);
+   if (!result || result.success !== true) {
+     return {
+       success: false,
+@@ -111,47 +208,201 @@ function runCommand(characterID, commandText) {
+   return {
+     success: true,
+     message: String(result.message || "Order accepted."),
+-    data: listForCharacter(characterID).data,
++    data: listForCharacter(characterID, { ...options, session }).data,
+   };
+ }
+ 
+-function performAction(characterID, action, input = {}) {
++function assignMinerToSite(characterID, selector, input = {}, options = {}) {
++  const activeConfig = options.config || config;
++  if (activeConfig.xCommandIndustrialEnabled === false) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_INDUSTRIAL_DISABLED",
++      message: "Industrial controls are disabled in X Command on this server.",
++    };
++  }
++  if (activeConfig.industrialHirelingsRemoteSitesEnabled !== true) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_REMOTE_SITES_DISABLED",
++      message: "Remote industrial site assignments are disabled on this server.",
++    };
++  }
++  const session = options.session || getCharacterSession(characterID);
++  if (!session) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_CHARACTER_OFFLINE",
++      message: "Log this character into EveJS before issuing an order.",
++    };
++  }
++  const siteID = toPositiveInt(input.siteID || input.assignedSiteID, 0);
++  if (!siteID) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_SITE_REQUIRED",
++      message: "Choose a valid mining site.",
++    };
++  }
++  const service = options.contractService || getDefaultContractService();
++  const runtime = options.hirelingRuntime || getDefaultIndustrialHirelingRuntime();
++  const listed = service.listForCharacter(toPositiveInt(characterID, 0));
++  if (!listed || listed.success !== true) {
++    return listed || { success: false, errorMsg: "X_COMMAND_INDUSTRIAL_LIST_FAILED" };
++  }
++  const contract = (listed.data.contracts || []).find((entry) => (
++    String(entry && entry.contractID || "") === selector
++  ));
++  if (!contract) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_CONTRACT_REQUIRED",
++      message: "Choose a valid hireling contract.",
++    };
++  }
++  if (String(contract.role || "") !== "miner") {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_SITE_REQUIRES_MINER",
++      message: "Only a mining contract can be assigned to an asteroid belt.",
++    };
++  }
++  const siteCatalog = options.siteCatalog || getDefaultIndustrialMiningSiteCatalog();
++  const validation = siteCatalog.validateSite(siteID, 0);
++  if (!validation || validation.success !== true) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_SITE_INVALID",
++      message: "That asteroid belt is not available in the EveJS universe data.",
++    };
++  }
++  const hasRuntimeBinding =
++    toPositiveInt(contract.runtimeFleetID, 0) > 0 ||
++    (Array.isArray(contract.runtimeEntityIDs) && contract.runtimeEntityIDs.length > 0);
++  if (hasRuntimeBinding) {
++    const standDown = runtime.standDown(session, contract, { nowMs: options.nowMs });
++    if (!standDown || standDown.success !== true) {
++      return {
++        success: false,
++        errorMsg: "X_COMMAND_SITE_REASSIGN_FAILED",
++        message: "The current mining operation could not be stood down safely.",
++      };
++    }
++  }
++  const assigned = service.assignSite({
++    ownerCharacterID: toPositiveInt(characterID, 0),
++    contractID: selector,
++    assignedSiteID: siteID,
++  }, options.nowMs);
++  if (!assigned || assigned.success !== true) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_SITE_ASSIGNMENT_REJECTED",
++      message: `The mining site assignment was rejected (${String(assigned && assigned.errorMsg || "unknown error")}).`,
++    };
++  }
++  const materialized = runtime.applyOrder(session, assigned.data, { nowMs: options.nowMs });
++  if (!materialized || materialized.success !== true) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_SITE_DEPLOYMENT_FAILED",
++      message:
++        `The belt assignment was saved, but the miner could not deploy (${String(materialized && materialized.errorMsg || "unknown error")}).`,
++      data: listForCharacter(characterID, {
++        ...options,
++        session,
++        contractService: service,
++        siteCatalog,
++      }).data,
++    };
++  }
++  const siteName = String(
++    validation.data && validation.data.siteDescription && validation.data.siteDescription.siteName ||
++    `site ${siteID}`,
++  );
++  const stateChanged = Boolean(materialized.data && materialized.data.stateChanged === true);
++  const deferred = Boolean(materialized.data && materialized.data.deferred === true);
++  let deploymentMessage = "";
++  if (stateChanged) {
++    deploymentMessage = String(
++      materialized.data && materialized.data.message ||
++      "The contract changed state before deployment; no replacement ship was deployed.",
++    );
++  } else if (deferred) {
++    deploymentMessage =
++      `${String(assigned.data.pilotName || assigned.data.contractID)} is assigned to ${siteName}. ` +
++      "The mining ship will deploy when a capsuleer enters that system.";
++  } else {
++    deploymentMessage =
++      `${String(assigned.data.pilotName || assigned.data.contractID)} is deployed at ${siteName}.`;
++  }
++  return {
++    success: true,
++    message: deploymentMessage,
++    data: listForCharacter(characterID, {
++      ...options,
++      session,
++      contractService: service,
++      siteCatalog,
++    }).data,
++  };
++}
++
++function performAction(characterID, action, input = {}, options = {}) {
++  const activeConfig = options.config || config;
++  if (
++    activeConfig.xCommandIndustrialEnabled === false ||
++    activeConfig.livingUniverseEnabled !== true ||
++    activeConfig.industrialHirelingsEnabled !== true
++  ) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_INDUSTRIAL_DISABLED",
++      message: "Industrial controls are disabled in X Command on this server.",
++    };
++  }
+   const normalizedAction = String(action || "").trim().toLowerCase();
+   if (normalizedAction === "hire") {
+     const role = String(input.role || "").trim().toLowerCase();
+     if (!["miner", "hauler"].includes(role)) {
+       return { success: false, errorMsg: "X_COMMAND_ROLE_INVALID", message: "Choose miner or hauler." };
+     }
+-    return runCommand(characterID, `hire ${role}`);
++    return runCommand(characterID, `hire ${role}`, options);
+   }
+   const selector = String(input.selector || input.contractID || "").trim();
+   if (!selector || !/^[A-Za-z0-9_-]{1,96}$/.test(selector)) {
+     return { success: false, errorMsg: "X_COMMAND_CONTRACT_REQUIRED", message: "Choose a valid hireling contract." };
+   }
++  if (normalizedAction === "assign_site") {
++    return assignMinerToSite(characterID, selector, input, options);
++  }
+   if (normalizedAction === "order") {
+     const order = String(input.order || "").trim().toLowerCase();
+     if (!ORDERS.has(order)) {
+       return { success: false, errorMsg: "X_COMMAND_ORDER_INVALID", message: "Choose mine, haul, standby, home, or withdraw." };
+     }
+-    return runCommand(characterID, `order ${selector} ${order}`);
++    return runCommand(characterID, `order ${selector} ${order}`, options);
+   }
+   if (normalizedAction === "destination") {
+     const destination = String(input.destination || "").trim().toLowerCase();
+     if (!/^(home|current|[1-9][0-9]{0,17})$/.test(destination)) {
+       return { success: false, errorMsg: "X_COMMAND_DESTINATION_INVALID", message: "Choose home, current, or a station ID." };
+     }
+-    return runCommand(characterID, `destination ${selector} ${destination}`);
++    return runCommand(characterID, `destination ${selector} ${destination}`, options);
+   }
+   if (SIMPLE_ACTIONS[normalizedAction]) {
+-    return runCommand(characterID, `${SIMPLE_ACTIONS[normalizedAction]} ${selector}`);
++    return runCommand(characterID, `${SIMPLE_ACTIONS[normalizedAction]} ${selector}`, options);
+   }
+   return { success: false, errorMsg: "X_COMMAND_ACTION_INVALID", message: "That industrial action is not available." };
+ }
+ 
+ module.exports = {
++  assignMinerToSite,
++  buildOperationalSystems,
+   getCharacterSession,
+   getSessionLocation,
+   listForCharacter,
+   performAction,
++  resolveContractPhase,
+   sanitizeContract,
+ };

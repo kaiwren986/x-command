@@ -1,0 +1,38 @@
+MIT License - Original X Command Contributions Only
+
+Copyright (c) 2026 X Command contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of the original contributions contained in this repository (the
+"Contributions"), to deal in the Contributions without restriction,
+including without limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of the Contributions,
+and to permit persons to whom the Contributions are furnished to do so,
+subject to the following conditions:
+
+The above copyright notice, this permission notice, and the scope notice
+below shall be included in all copies or substantial portions of the
+Contributions.
+
+THE CONTRIBUTIONS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO
+EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE CONTRIBUTIONS OR
+THE USE OR OTHER DEALINGS IN THE CONTRIBUTIONS.
+
+Scope and third-party notice
+----------------------------
+
+This license applies only to original X Command interface code, integration
+code, documentation, and project artwork, and only to the extent that the
+contributors have the right to license those contributions. It does not
+license or redistribute an EveJS server baseline, an EVE Online client, CCP
+Games assets, trademarks, databases, EVE Image Server content, or any other
+third-party material. Those materials remain subject to their own terms.
+
+This independent project is not affiliated with, endorsed by, or sponsored
+by CCP Games or any upstream server project. EVE Online and related
+trademarks belong to CCP Games. All other third-party names and marks belong
+to their respective owners.

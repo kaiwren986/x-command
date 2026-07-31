@@ -1,0 +1,1246 @@
+diff --git a/server/scripts/verifyIndustrialHirelingContracts.js b/server/scripts/verifyIndustrialHirelingContracts.js
+index b43b3ca..f0e61a1 100644
+--- a/server/scripts/verifyIndustrialHirelingContracts.js
++++ b/server/scripts/verifyIndustrialHirelingContracts.js
+@@ -43,6 +43,12 @@ const {
+   __dirname,
+   "../src/services/industrialHirelings/industrialHirelingScheduler",
+ ));
++const {
++  createIndustrialHirelingIdentityService,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingIdentity",
++));
+ 
+ function clone(value) {
+   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+@@ -136,6 +142,58 @@ function makeConfig(overrides = {}) {
+   };
+ }
+ 
++function createFakePhysicalBudget(options = {}) {
++  const reservations = new Map();
++  return {
++    reserve(request) {
++      if (options.deny === true) {
++        return { success: false, reason: "GLOBAL_LIMIT" };
++      }
++      const existing = reservations.get(request.reservationID);
++      if (existing) return { success: true, reason: "ALREADY_RESERVED", reservation: existing };
++      reservations.set(request.reservationID, clone(request));
++      return { success: true, reason: "RESERVED", reservation: clone(request) };
++    },
++    release(reservationID) {
++      return reservations.delete(String(reservationID));
++    },
++    getReservation(reservationID) {
++      return clone(reservations.get(String(reservationID)) || null);
++    },
++    get size() { return reservations.size; },
++  };
++}
++
++function createFakeIdentityService(contractService, pilotCharacterID, pilotName = "Test Hireling") {
++  return {
++    markInSpace(contract, _systemID, nowMs) {
++      const saved = contractService.setPersistentIdentity({
++        ownerCharacterID: contract.ownerCharacterID,
++        contractID: contract.contractID,
++        pilotIdentityID: pilotCharacterID,
++        pilotActorID: `test_hireling_actor_${pilotCharacterID}`,
++        pilotName,
++      }, nowMs);
++      return saved && saved.success === true
++        ? {
++            success: true,
++            data: {
++              contract: saved.data,
++              actorID: saved.data.pilotActorID,
++              pilot: {
++                characterID: pilotCharacterID,
++                characterName: pilotName,
++              },
++            },
++          }
++        : saved;
++    },
++    markDocked(contract) {
++      return { success: true, data: { contract } };
++    },
++  };
++}
++
+ function verifyDisabledModeDoesNoWork() {
+   const noTouchStore = new Proxy({}, {
+     get() {
+@@ -384,6 +442,7 @@ function verifyMinerRuntimeAdapter() {
+     },
+   };
+   const miningCalls = [];
++  const physicalBudget = createFakePhysicalBudget();
+   const miningOperations = {
+     getManagedMiningFleet() { return null; },
+     destroyManagedMiningFleetsByOwner(owner) {
+@@ -409,6 +468,8 @@ function verifyMinerRuntimeAdapter() {
+     config,
+     contractService: service,
+     miningOperations,
++    physicalBudget,
++    identityService: createFakeIdentityService(service, 2_120_004_001, "Miner Test"),
+     spaceRuntime: { ensureScene: () => scene },
+   });
+   const session = {
+@@ -421,6 +482,7 @@ function verifyMinerRuntimeAdapter() {
+   assert.equal(materialized.data.contract.runtimeFleetID, 12);
+   assert.deepEqual(materialized.data.contract.runtimeEntityIDs, [5001]);
+   assert.equal(materialized.data.contract.pilotIdentityID, 2_120_004_001);
++  assert.equal(physicalBudget.size, 1);
+   const spawnCall = miningCalls.find((entry) => entry[0] === "spawn");
+   assert.ok(spawnCall);
+   assert.equal(spawnCall[2].minerAmount, 1);
+@@ -428,6 +490,8 @@ function verifyMinerRuntimeAdapter() {
+   assert.equal(spawnCall[2].onGridSupport, true);
+   assert.equal(spawnCall[2].cargoOwnerID, 888);
+   assert.equal(spawnCall[2].cargoCorporationID, 98_000_001);
++  assert.equal(spawnCall[2].pilotIdentity.characterID, 2_120_004_001);
++  assert.match(spawnCall[2].livingUniverseActorID, /test_hireling_actor/);
+ 
+   const stoodDown = runtime.standDown(session, materialized.data.contract, { nowMs: nowMs + 3 });
+   assert.equal(stoodDown.success, true);
+@@ -435,6 +499,7 @@ function verifyMinerRuntimeAdapter() {
+   assert.equal(stoodDown.data.contract.runtimeFleetID, 0);
+   assert.deepEqual(stoodDown.data.contract.runtimeEntityIDs, []);
+   assert.ok(miningCalls.some((entry) => entry[0] === "settle"));
++  assert.equal(physicalBudget.size, 0);
+ }
+ 
+ function verifyHaulerCustodyRuntimeAndRestartRecovery() {
+@@ -543,6 +608,7 @@ function verifyHaulerCustodyRuntimeAndRestartRecovery() {
+     worldData,
+   });
+   let spawnOptions = null;
++  const physicalBudget = createFakePhysicalBudget();
+   const miningOperations = {
+     getManagedMiningFleet() { return null; },
+     destroyManagedMiningFleetsByOwner() {
+@@ -561,6 +627,12 @@ function verifyHaulerCustodyRuntimeAndRestartRecovery() {
+     contractService,
+     miningOperations,
+     cargoCustody,
++    physicalBudget,
++    identityService: createFakeIdentityService(
++      contractService,
++      2_120_004_002,
++      "Hauler Test",
++    ),
+     spaceRuntime: { ensureScene: () => scene },
+   });
+   const session = {
+@@ -572,6 +644,8 @@ function verifyHaulerCustodyRuntimeAndRestartRecovery() {
+   assert.equal(materialized.success, true);
+   assert.ok(spawnOptions);
+   assert.equal(spawnOptions.externalContainerID, containerEntity.itemID);
++  assert.equal(spawnOptions.pilotIdentity.characterID, 2_120_004_002);
++  assert.equal(physicalBudget.size, 1);
+   const reservedManifest = stateStore.listManifests({
+     contractID: hired.data.contractID,
+   })[0];
+@@ -618,6 +692,107 @@ function verifyHaulerCustodyRuntimeAndRestartRecovery() {
+   assert.equal(completedContract.activeManifestID, null);
+   assert.equal(completedContract.statistics.tripsCompleted, 1);
+   assert.equal(completedContract.statistics.cargoHauledM3, 100);
++  spawnOptions.onManagedFleetDestroyed({ reason: "external_departure" });
++  assert.equal(physicalBudget.size, 0);
++}
++
++function verifyPhysicalBudgetDenialDoesNotSpawn() {
++  const repo = createFakeRepository();
++  const config = makeConfig();
++  const stateStore = createStateStore({ repo });
++  const contractService = createContractService({ config, stateStore });
++  const nowMs = 1_940_000_000_000;
++  const hired = contractService.hire({
++    ownerCharacterID: 1001,
++    role: ROLE.MINER,
++    homeStationID: 60003760,
++  }, nowMs);
++  const ordered = contractService.issueOrder({
++    ownerCharacterID: 1001,
++    contractID: hired.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 30000142,
++    assignedTargetID: 1_400_001_001,
++  }, nowMs + 1);
++  let spawnCount = 0;
++  const entity = { itemID: 1_400_001_001, position: { x: 0, y: 0, z: 0 } };
++  const runtime = createIndustrialHirelingRuntime({
++    config,
++    contractService,
++    physicalBudget: createFakePhysicalBudget({ deny: true }),
++    identityService: createFakeIdentityService(contractService, 2_120_004_003),
++    cargoCustody: { getOpenManifestForContract: () => null },
++    miningOperations: {
++      getManagedMiningFleet: () => null,
++      destroyManagedMiningFleetsByOwner: () => ({ success: true, data: {} }),
++      spawnManagedMiningFleet() {
++        spawnCount += 1;
++        return { success: false };
++      },
++    },
++    spaceRuntime: {
++      ensureScene: () => ({
++        systemID: 30000142,
++        getEntityByID: () => entity,
++      }),
++    },
++  });
++  const result = runtime.applyOrder({
++    characterID: 1001,
++    _space: { systemID: 30000142, shipID: entity.itemID },
++  }, ordered.data, { nowMs: nowMs + 2 });
++  assert.equal(result.errorMsg, "INDUSTRIAL_HIRELING_PHYSICAL_BUDGET_FULL");
++  assert.equal(spawnCount, 0);
++}
++
++function verifyStableLivingUniverseIdentity() {
++  const repo = createFakeRepository();
++  const config = makeConfig();
++  const stateStore = createStateStore({ repo });
++  const contractService = createContractService({ config, stateStore });
++  const hired = contractService.hire({
++    ownerCharacterID: 1101,
++    ownerCorporationID: 98_000_010,
++    role: ROLE.MINER,
++    homeStationID: 60003760,
++  }, 1_960_000_000_000);
++  const records = new Map();
++  const pilotDirectory = {
++    syncActorChanges(actors, options) {
++      for (const actor of actors) {
++        const actorNumber = Number(String(actor.actorID).match(/(\d+)$/)[1]);
++        actor.pilot = {
++          characterID: 2_120_000_000 + actorNumber,
++          characterName: `Stable Pilot ${actorNumber}`,
++        };
++        const presence = options.resolvePresence(actor);
++        records.set(actor.pilot.characterID, {
++          ...actor.pilot,
++          actorID: actor.actorID,
++          corporationID: actor.corporationID,
++          solarSystemID: presence.solarSystemID,
++          localVisible: presence.localVisible,
++        });
++      }
++      return { identitiesChanged: true };
++    },
++    getPilotRecord(characterID) {
++      return clone(records.get(Number(characterID)) || null);
++    },
++  };
++  const identity = createIndustrialHirelingIdentityService({
++    pilotDirectory,
++    contractService,
++  });
++  const first = identity.markInSpace(hired.data, 30000142, 1_960_000_000_001);
++  assert.equal(first.success, true);
++  assert.equal(first.data.pilot.characterID, 2_125_000_001);
++  assert.equal(first.data.pilot.localVisible, true);
++  assert.equal(first.data.contract.shipIdentityID, 8_700_000_000_000_001);
++  const docked = identity.markDocked(first.data.contract, 1_960_000_000_002);
++  assert.equal(docked.success, true);
++  assert.equal(docked.data.pilot.characterID, first.data.pilot.characterID);
++  assert.equal(docked.data.pilot.localVisible, false);
+ }
+ 
+ function verifyDisabledSchedulerCreatesNoTimerOrStateWork() {
+@@ -637,10 +812,61 @@ function verifyDisabledSchedulerCreatesNoTimerOrStateWork() {
+   assert.equal(timerCalls, 0);
+ }
+ 
++function verifySchedulerBoundsCargoAndExpiryWork() {
++  const calls = [];
++  let intervalCallback = null;
++  let intervalDelay = 0;
++  let timerCleared = false;
++  const scheduler = createIndustrialHirelingScheduler({
++    config: makeConfig(),
++    now: () => 1_950_000_000_000,
++    cargoCustody: {
++      reconcileDueManifests(nowMs, options) {
++        calls.push(["cargo", nowMs, options.maxJobs]);
++        return { success: true, data: { inspected: 0 } };
++      },
++    },
++    contractService: {
++      reconcileExpired(nowMs, options) {
++        calls.push(["expiry", nowMs, options.maxJobs]);
++        const standDown = options.beforeArchive({ contractID: "test" }, nowMs);
++        assert.equal(standDown.success, true);
++        return { success: true, data: { expiredCount: 1 } };
++      },
++    },
++    hirelingRuntime: {
++      standDown(_session, contract, options) {
++        calls.push(["standDown", contract.contractID, options.nowMs]);
++        return { success: true };
++      },
++    },
++    setIntervalFn(callback, delay) {
++      intervalCallback = callback;
++      intervalDelay = delay;
++      return { unref() {} };
++    },
++    clearIntervalFn() { timerCleared = true; },
++  });
++  const started = scheduler.start();
++  assert.equal(started.success, true);
++  assert.equal(intervalDelay, 5000);
++  assert.equal(typeof intervalCallback, "function");
++  assert.deepEqual(calls.slice(0, 3).map((entry) => entry[0]), [
++    "cargo",
++    "expiry",
++    "standDown",
++  ]);
++  scheduler.stop();
++  assert.equal(timerCleared, true);
++}
++
+ verifyDisabledModeDoesNoWork();
+ verifyPersistenceLifecycleAndRoleGates();
+ verifyPlayerCommandSurface();
+ verifyMinerRuntimeAdapter();
+ verifyHaulerCustodyRuntimeAndRestartRecovery();
++verifyPhysicalBudgetDenialDoesNotSpawn();
++verifyStableLivingUniverseIdentity();
+ verifyDisabledSchedulerCreatesNoTimerOrStateWork();
++verifySchedulerBoundsCargoAndExpiryWork();
+ console.log("Industrial hireling contract verification passed.");
+diff --git a/server/src/services/industrialHirelings/industrialHirelingCommand.js b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+index b77e2ed..b4d7f67 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingCommand.js
++++ b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+@@ -74,12 +74,13 @@ function formatContract(contract, nowMs = Date.now()) {
+   const parts = [
+     formatContractRef(contract),
+     String(contract && contract.role || "unknown"),
++    contract && contract.pilotName ? `pilot=${contract.pilotName}` : null,
+     String(contract && contract.state || "unknown"),
+     `order=${formatOrder(contract && contract.order)}`,
+     `home=${toPositiveInt(contract && contract.homeStationID, 0) || "unset"}`,
+     `destination=${toPositiveInt(contract && contract.destinationStationID, 0) || "unset"}`,
+     `expires=${formatRemainingHours(contract && contract.expiresAtMs, nowMs)}`,
+-  ];
++  ].filter(Boolean);
+   if (contract && contract.role === ROLE.HAULER) {
+     parts.push(`cargo=${String(contract.cargoStatus || "idle").replace(/_/g, " ")}`);
+     parts.push(`trips=${toPositiveInt(contract.statistics && contract.statistics.tripsCompleted, 0)}`);
+@@ -114,6 +115,10 @@ function formatError(result) {
+       "That contract has reserved or in-transit cargo. Let delivery finish before changing its destination or dismissing it.",
+     INDUSTRIAL_HIRELING_HAULER_RUNTIME_UNAVAILABLE:
+       "The server does not have the visible hauler runtime installed.",
++    INDUSTRIAL_HIRELING_PHYSICAL_BUDGET_FULL:
++      "The living universe is at its safe materialized-ship limit in this system. Try the order again shortly.",
++    INDUSTRIAL_HIRELING_IDENTITY_CREATE_FAILED:
++      "The living universe could not register this hireling's pilot identity.",
+   };
+   return messages[code] || `Industrial hireling request failed: ${code}.`;
+ }
+diff --git a/server/src/services/industrialHirelings/industrialHirelingContracts.js b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+index a9cb7e0..c368e69 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingContracts.js
++++ b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+@@ -23,6 +23,8 @@ const ORDER = Object.freeze({
+   EMERGENCY_WITHDRAW: "emergency_withdraw",
+ });
+ 
++const SHIP_IDENTITY_BASE = 8_700_000_000_000_000;
++
+ const ACTIVE_STATES = Object.freeze([
+   CONTRACT_STATE.ACTIVE,
+   CONTRACT_STATE.PAUSED,
+@@ -159,8 +161,11 @@ function createContractService(options = {}) {
+       destinationStationID: toPositiveInt(input.homeStationID, 0),
+       runtimeFleetID: 0,
+       runtimeEntityIDs: [],
++      runtimeShipItemID: 0,
+       pilotIdentityID: 0,
+-      shipIdentityID: 0,
++      pilotActorID: null,
++      pilotName: null,
++      shipIdentityID: SHIP_IDENTITY_BASE + allocated.data.serial,
+       cargoPolicy: role === ROLE.HAULER ? "employer_owned_jetcans_only" : null,
+       activeManifestID: null,
+       cargoStatus: role === ROLE.HAULER ? "idle" : null,
+@@ -284,6 +289,7 @@ function createContractService(options = {}) {
+       order: ORDER.STANDBY,
+       runtimeFleetID: 0,
+       runtimeEntityIDs: [],
++      runtimeShipItemID: 0,
+       updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
+       revision: toPositiveInt(current.revision, 1) + 1,
+     };
+@@ -320,6 +326,7 @@ function createContractService(options = {}) {
+       order: ORDER.RETURN_HOME,
+       runtimeFleetID: 0,
+       runtimeEntityIDs: [],
++      runtimeShipItemID: 0,
+       updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
+       revision: toPositiveInt(current.revision, 1) + 1,
+     };
+@@ -385,7 +392,34 @@ function createContractService(options = {}) {
+         .map((value) => toPositiveInt(value, 0))
+         .filter(Boolean),
+       pilotIdentityID: toPositiveInt(input.pilotIdentityID, toPositiveInt(current.pilotIdentityID, 0)),
+-      shipIdentityID: toPositiveInt(input.shipIdentityID, toPositiveInt(current.shipIdentityID, 0)),
++      runtimeShipItemID: toPositiveInt(input.runtimeShipItemID, 0),
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
++  function setPersistentIdentity(input = {}, nowMs = Date.now()) {
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const pilotIdentityID = toPositiveInt(input.pilotIdentityID, 0);
++    const pilotActorID = String(input.pilotActorID || "").trim();
++    if (!ownerCharacterID || !contractID || !pilotIdentityID || !pilotActorID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_IDENTITY_REQUIRED" };
++    }
++    const store = getStateStore();
++    const current = store.getContract(contractID);
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const next = {
++      ...current,
++      pilotIdentityID,
++      pilotActorID,
++      pilotName: String(input.pilotName || current.pilotName || "").trim() || null,
+       updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
+       revision: toPositiveInt(current.revision, 1) + 1,
+     };
+@@ -450,6 +484,7 @@ function createContractService(options = {}) {
+       order: ORDER.STANDBY,
+       runtimeFleetID: 0,
+       runtimeEntityIDs: [],
++      runtimeShipItemID: 0,
+       lastDeliveryAtMs: deliveredAtMs,
+       lastDeliveryStationID: toPositiveInt(input.destinationStationID, 0),
+       updatedAtMs: deliveredAtMs,
+@@ -466,25 +501,85 @@ function createContractService(options = {}) {
+       : saved;
+   }
+ 
+-  function reconcileExpired(nowMs = Date.now()) {
++  function recordHullLoss(input = {}, nowMs = Date.now()) {
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    const store = getStateStore();
++    const current = contractID ? store.getContract(contractID) : null;
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    const currentStatistics = current.statistics && typeof current.statistics === "object"
++      ? current.statistics
++      : {};
++    const next = {
++      ...current,
++      order: ORDER.STANDBY,
++      runtimeFleetID: 0,
++      runtimeEntityIDs: [],
++      runtimeShipItemID: 0,
++      updatedAtMs: normalizedNowMs,
++      revision: toPositiveInt(current.revision, 1) + 1,
++      statistics: {
++        ...currentStatistics,
++        hullLosses: Math.max(0, toPositiveInt(currentStatistics.hullLosses, 0)) + 1,
++      },
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
++  function reconcileExpired(nowMs = Date.now(), reconcileOptions = {}) {
+     if (
+       config.livingUniverseEnabled !== true ||
+       config.industrialHirelingsEnabled !== true
+     ) {
+-      return { success: true, data: { enabled: false, expiredCount: 0 } };
++      return {
++        success: true,
++        data: { enabled: false, expiredCount: 0, deferredCount: 0, failedCount: 0 },
++      };
+     }
+     const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
+     const store = getStateStore();
++    const maxJobs = Math.max(
++      1,
++      toPositiveInt(
++        reconcileOptions.maxJobs,
++        toPositiveInt(config.industrialHirelingsMaxJobsPerPass, 4),
++      ),
++    );
+     const due = store.listContracts({ states: ACTIVE_STATES })
+-      .filter((contract) => Math.max(0, Number(contract.expiresAtMs) || 0) <= normalizedNowMs);
++      .filter((contract) => Math.max(0, Number(contract.expiresAtMs) || 0) <= normalizedNowMs)
++      .slice(0, maxJobs);
+     let expiredCount = 0;
++    let deferredCount = 0;
++    let failedCount = 0;
+     for (const current of due) {
++      if (
++        String(current.activeManifestID || "").trim() &&
++        ["reserved", "collecting", "in_transit", "recovery_required"]
++          .includes(String(current.cargoStatus || ""))
++      ) {
++        deferredCount += 1;
++        continue;
++      }
++      if (typeof reconcileOptions.beforeArchive === "function") {
++        const standDownResult = reconcileOptions.beforeArchive(current, normalizedNowMs);
++        if (!standDownResult || standDownResult.success !== true) {
++          failedCount += 1;
++          continue;
++        }
++      }
+       const expired = {
+         ...current,
+         state: CONTRACT_STATE.EXPIRED,
+         order: ORDER.RETURN_HOME,
+         runtimeFleetID: 0,
+         runtimeEntityIDs: [],
++        runtimeShipItemID: 0,
+         updatedAtMs: normalizedNowMs,
+         revision: toPositiveInt(current.revision, 1) + 1,
+       };
+@@ -493,7 +588,10 @@ function createContractService(options = {}) {
+         expiredCount += 1;
+       }
+     }
+-    return { success: true, data: { enabled: true, expiredCount } };
++    return {
++      success: true,
++      data: { enabled: true, expiredCount, deferredCount, failedCount },
++    };
+   }
+ 
+   return Object.freeze({
+@@ -504,10 +602,12 @@ function createContractService(options = {}) {
+     listForCharacter,
+     pause,
+     reconcileExpired,
++    recordHullLoss,
+     resume,
+     recordHaulDelivery,
+     setDestination,
+     setCargoManifest,
++    setPersistentIdentity,
+     setRuntimeBinding,
+   });
+ }
+@@ -526,6 +626,7 @@ module.exports = {
+   ORDER,
+   ORDERS_BY_ROLE,
+   ROLE,
++  SHIP_IDENTITY_BASE,
+   createContractService,
+   getDefaultContractService,
+   normalizeOrder,
+diff --git a/server/src/services/industrialHirelings/industrialHirelingIdentity.js b/server/src/services/industrialHirelings/industrialHirelingIdentity.js
+new file mode 100644
+index 0000000..1b9fdb1
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingIdentity.js
+@@ -0,0 +1,145 @@
++"use strict";
++
++const path = require("path");
++
++const ACTOR_NUMBER_BASE = 5_000_000;
++const ACTOR_NUMBER_MAX = 9_999_999;
++
++function getDefaultPilotDirectory() {
++  return require(path.join(
++    __dirname,
++    "../../space/npc/ambientTraffic/livingUniversePilotDirectory",
++  ));
++}
++
++function getDefaultContractService() {
++  return require("./industrialHirelingContracts").getDefaultContractService();
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function createIndustrialHirelingIdentityService(options = {}) {
++  const pilotDirectory = options.pilotDirectory || getDefaultPilotDirectory();
++  const contractService = options.contractService || getDefaultContractService();
++
++  function buildActorNumber(contract) {
++    const serial = toPositiveInt(contract && contract.serial, 0);
++    const actorNumber = ACTOR_NUMBER_BASE + serial;
++    return actorNumber <= ACTOR_NUMBER_MAX ? actorNumber : 0;
++  }
++
++  function buildActorID(contract) {
++    const actorNumber = buildActorNumber(contract);
++    return actorNumber > 0
++      ? `industrial_hireling_actor_${String(actorNumber).padStart(7, "0")}`
++      : null;
++  }
++
++  function ensureIdentity(contract, presence = {}, nowMs = Date.now()) {
++    if (!contract || !contract.contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const actorNumber = buildActorNumber(contract);
++    const actorID = buildActorID(contract);
++    if (!actorNumber || !actorID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_IDENTITY_RANGE_EXHAUSTED" };
++    }
++    const corporationID = toPositiveInt(contract.ownerCorporationID, 1000035);
++    const systemID = toPositiveInt(
++      presence.systemID,
++      toPositiveInt(contract.assignedSystemID, 0),
++    );
++    const stationID = presence.localVisible === false
++      ? toPositiveInt(presence.stationID, toPositiveInt(contract.homeStationID, 0))
++      : 0;
++    const actor = {
++      actorID,
++      role: String(contract.role || "hauler"),
++      corporationID,
++      homeStationID: toPositiveInt(contract.homeStationID, 0),
++      currentSystemID: systemID,
++      currentAssignment: String(contract.order || "standby"),
++      pilot: toPositiveInt(contract.pilotIdentityID, 0) > 0
++        ? {
++            characterID: toPositiveInt(contract.pilotIdentityID, 0),
++            characterName: String(contract.pilotName || "").trim() || undefined,
++          }
++        : undefined,
++    };
++    pilotDirectory.syncActorChanges([actor], {
++      getProfile() {
++        return { corporationID, factionID: 0, raceID: 1 };
++      },
++      resolvePresence() {
++        return {
++          solarSystemID: systemID,
++          stationID: stationID || null,
++          localVisible: presence.localVisible !== false && systemID > 0,
++          state: presence.localVisible === false ? "docked_offline" : "in_space_materialized",
++          assignment: String(contract.order || "standby"),
++        };
++      },
++    });
++    const pilot = actor.pilot && actor.pilot.characterID
++      ? pilotDirectory.getPilotRecord(actor.pilot.characterID)
++      : null;
++    if (!pilot) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_IDENTITY_CREATE_FAILED" };
++    }
++    const saved = contractService.setPersistentIdentity({
++      ownerCharacterID: contract.ownerCharacterID,
++      contractID: contract.contractID,
++      pilotIdentityID: pilot.characterID,
++      pilotActorID: actorID,
++      pilotName: pilot.characterName,
++    }, nowMs);
++    if (!saved || saved.success !== true) return saved;
++    return {
++      success: true,
++      data: {
++        actor,
++        actorID,
++        pilot,
++        contract: saved.data,
++      },
++    };
++  }
++
++  function markInSpace(contract, systemID, nowMs = Date.now()) {
++    return ensureIdentity(contract, { systemID, localVisible: true }, nowMs);
++  }
++
++  function markDocked(contract, nowMs = Date.now()) {
++    return ensureIdentity(contract, {
++      systemID: toPositiveInt(contract && contract.assignedSystemID, 0),
++      stationID: toPositiveInt(contract && contract.homeStationID, 0),
++      localVisible: false,
++    }, nowMs);
++  }
++
++  return Object.freeze({
++    ACTOR_NUMBER_BASE,
++    ACTOR_NUMBER_MAX,
++    buildActorID,
++    buildActorNumber,
++    ensureIdentity,
++    markDocked,
++    markInSpace,
++  });
++}
++
++let defaultService = null;
++function getDefaultIndustrialHirelingIdentityService() {
++  if (!defaultService) defaultService = createIndustrialHirelingIdentityService();
++  return defaultService;
++}
++
++module.exports = {
++  ACTOR_NUMBER_BASE,
++  ACTOR_NUMBER_MAX,
++  createIndustrialHirelingIdentityService,
++  getDefaultIndustrialHirelingIdentityService,
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingRuntime.js b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+index f432377..80edc41 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingRuntime.js
++++ b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+@@ -25,6 +25,15 @@ function getDefaultCargoCustodyService() {
+   return require("./industrialHirelingCargoCustody").getDefaultCargoCustodyService();
+ }
+ 
++function getDefaultPhysicalBudget() {
++  return require(path.join(__dirname, "../../space/npc/npcPhysicalBudget"));
++}
++
++function getDefaultIdentityService() {
++  return require("./industrialHirelingIdentity")
++    .getDefaultIndustrialHirelingIdentityService();
++}
++
+ function toPositiveInt(value, fallback = 0) {
+   const numeric = Math.trunc(Number(value) || 0);
+   return numeric > 0 ? numeric : fallback;
+@@ -36,6 +45,72 @@ function createIndustrialHirelingRuntime(options = {}) {
+   const miningOperations = options.miningOperations || getDefaultMiningOperations();
+   const spaceRuntime = options.spaceRuntime || getDefaultSpaceRuntime();
+   const cargoCustody = options.cargoCustody || getDefaultCargoCustodyService();
++  let physicalBudget = options.physicalBudget || null;
++  let identityService = options.identityService || null;
++
++  function getPhysicalBudget() {
++    if (!physicalBudget) physicalBudget = getDefaultPhysicalBudget();
++    return physicalBudget;
++  }
++
++  function getIdentityService() {
++    if (!identityService) identityService = getDefaultIdentityService();
++    return identityService;
++  }
++
++  function getReservationID(contract) {
++    return `${OPERATOR_KIND}:${String(contract && contract.contractID || "")}`;
++  }
++
++  function reservePhysicalShip(contract, systemID) {
++    const result = getPhysicalBudget().reserve({
++      reservationID: getReservationID(contract),
++      ownerKind: OPERATOR_KIND,
++      ownerID: String(contract && contract.contractID || ""),
++      systemID: toPositiveInt(systemID, 0),
++      shipCount: 1,
++      priority: 40,
++      metadata: {
++        role: String(contract && contract.role || ""),
++        ownerCharacterID: toPositiveInt(contract && contract.ownerCharacterID, 0),
++      },
++    });
++    return result && result.success === true
++      ? { success: true, data: result }
++      : {
++          success: false,
++          errorMsg: "INDUSTRIAL_HIRELING_PHYSICAL_BUDGET_FULL",
++          data: result || null,
++        };
++  }
++
++  function releasePhysicalShip(contract) {
++    const budget = getPhysicalBudget();
++    const reservationID = getReservationID(contract);
++    if (
++      typeof budget.getReservation === "function" &&
++      !budget.getReservation(reservationID)
++    ) {
++      return false;
++    }
++    return budget.release(reservationID);
++  }
++
++  function buildManagedCleanup(contract) {
++    return (event = {}) => {
++      releasePhysicalShip(contract);
++      getIdentityService().markDocked(contract);
++      if (
++        String(event.reason || "") === "entities_missing" &&
++        typeof contractService.recordHullLoss === "function"
++      ) {
++        contractService.recordHullLoss({
++          ownerCharacterID: contract.ownerCharacterID,
++          contractID: contract.contractID,
++        });
++      }
++    };
++  }
+ 
+   function resolveScene(session, contract) {
+     const systemID = toPositiveInt(
+@@ -97,12 +172,19 @@ function createIndustrialHirelingRuntime(options = {}) {
+       ) || 0;
+     }
+     const destroyed = typeof miningOperations.destroyManagedMiningFleetsByOwner === "function"
+-      ? miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions)
++      ? miningOperations.destroyManagedMiningFleetsByOwner({
++          ...ownerOptions,
++          reason: "stand_down",
++        })
+       : { success: true, data: { destroyedCount: 0 } };
+     if (!destroyed || destroyed.success !== true) {
+       return destroyed || { success: false, errorMsg: "INDUSTRIAL_HIRELING_STAND_DOWN_FAILED" };
+     }
++    releasePhysicalShip(contract);
+     const cleared = clearBinding(contract, runtimeOptions.nowMs);
++    if (cleared && cleared.success === true) {
++      getIdentityService().markDocked(cleared.data, runtimeOptions.nowMs);
++    }
+     return cleared && cleared.success === true
+       ? {
+           success: true,
+@@ -131,33 +213,55 @@ function createIndustrialHirelingRuntime(options = {}) {
+     if (!scene || !centerTarget) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
+     }
+-    const ownerOptions = getOwnerOptions(contract);
++    const identityResult = getIdentityService().markInSpace(
++      contract,
++      scene.systemID,
++      runtimeOptions.nowMs,
++    );
++    if (!identityResult || identityResult.success !== true) return identityResult;
++    const identityContract = identityResult.data.contract;
++    const ownerOptions = getOwnerOptions(identityContract);
+     const existingFleet = toPositiveInt(contract.runtimeFleetID, 0) > 0 &&
+       typeof miningOperations.getManagedMiningFleet === "function"
+       ? miningOperations.getManagedMiningFleet(contract.runtimeFleetID, ownerOptions)
+       : null;
+     if (existingFleet) {
+-      return { success: true, data: { contract, reused: true, fleetRecord: existingFleet } };
++      const reservation = reservePhysicalShip(identityContract, scene.systemID);
++      if (!reservation.success) return reservation;
++      return {
++        success: true,
++        data: { contract: identityContract, reused: true, fleetRecord: existingFleet },
++      };
+     }
+     if (typeof miningOperations.destroyManagedMiningFleetsByOwner === "function") {
+-      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++      miningOperations.destroyManagedMiningFleetsByOwner({
++        ...ownerOptions,
++        reason: "replace_stale_runtime",
++      });
+     }
++    const reservation = reservePhysicalShip(identityContract, scene.systemID);
++    if (!reservation.success) return reservation;
+     const spawned = miningOperations.spawnManagedMiningFleet(scene, {
+       ...ownerOptions,
+       source: "industrial_hireling",
+-      createdByCharacterID: contract.ownerCharacterID,
++      createdByCharacterID: identityContract.ownerCharacterID,
+       targetShipID: playerShipID,
+       centerTarget,
+       minerAmount: 1,
+       haulerAmount: 0,
+       onGridSupport: true,
+       physicalShipLimit: 1,
+-      cargoOwnerID: contract.ownerCharacterID,
+-      cargoCorporationID: toPositiveInt(contract.ownerCorporationID, 0),
++      cargoOwnerID: identityContract.ownerCharacterID,
++      cargoCorporationID: toPositiveInt(identityContract.ownerCorporationID, 0),
+       cargoTransient: false,
+-      jetcanNamePrefix: `Hireling ${toPositiveInt(contract.serial, 0) || "Miner"}`,
++      jetcanNamePrefix: String(identityResult.data.pilot.characterName || "Hireling Miner"),
++      pilotIdentity: identityResult.data.pilot,
++      livingUniverseActorID: identityResult.data.actorID,
++      managedRole: ROLE.MINER,
++      onManagedFleetDestroyed: buildManagedCleanup(identityContract),
+     });
+     if (!spawned || spawned.success !== true || !spawned.data || !spawned.data.fleetRecord) {
++      releasePhysicalShip(identityContract);
+       return spawned || { success: false, errorMsg: "INDUSTRIAL_HIRELING_MINER_SPAWN_FAILED" };
+     }
+     const fleetRecord = spawned.data.fleetRecord;
+@@ -166,18 +270,22 @@ function createIndustrialHirelingRuntime(options = {}) {
+       ? scene.getEntityByID(entityIDs[0])
+       : null;
+     const bound = contractService.setRuntimeBinding({
+-      ownerCharacterID: contract.ownerCharacterID,
+-      contractID: contract.contractID,
++      ownerCharacterID: identityContract.ownerCharacterID,
++      contractID: identityContract.contractID,
+       runtimeFleetID: fleetRecord.fleetID,
+       runtimeEntityIDs: entityIDs,
+       pilotIdentityID: toPositiveInt(
+-        firstEntity && (firstEntity.pilotCharacterID || firstEntity.characterID),
+-        toPositiveInt(contract.pilotIdentityID, 0),
++        identityResult.data.pilot.characterID,
++        toPositiveInt(identityContract.pilotIdentityID, 0),
+       ),
+-      shipIdentityID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
++      runtimeShipItemID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
+     }, runtimeOptions.nowMs);
+     if (!bound || bound.success !== true) {
+-      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++      miningOperations.destroyManagedMiningFleetsByOwner({
++        ...ownerOptions,
++        reason: "bind_failed",
++      });
++      releasePhysicalShip(identityContract);
+       return bound || { success: false, errorMsg: "INDUSTRIAL_HIRELING_BIND_FAILED" };
+     }
+     return {
+@@ -207,18 +315,30 @@ function createIndustrialHirelingRuntime(options = {}) {
+     if (!scene || !centerTarget) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
+     }
+-    const ownerOptions = getOwnerOptions(contract);
++    const identityResult = getIdentityService().markInSpace(
++      contract,
++      scene.systemID,
++      runtimeOptions.nowMs,
++    );
++    if (!identityResult || identityResult.success !== true) return identityResult;
++    const identityContract = identityResult.data.contract;
++    const ownerOptions = getOwnerOptions(identityContract);
+     const existingFleet = toPositiveInt(contract.runtimeFleetID, 0) > 0 &&
+       typeof miningOperations.getManagedMiningFleet === "function"
+       ? miningOperations.getManagedMiningFleet(contract.runtimeFleetID, ownerOptions)
+       : null;
+     if (existingFleet) {
+-      return { success: true, data: { contract, reused: true, fleetRecord: existingFleet } };
++      const reservation = reservePhysicalShip(identityContract, scene.systemID);
++      if (!reservation.success) return reservation;
++      return {
++        success: true,
++        data: { contract: identityContract, reused: true, fleetRecord: existingFleet },
++      };
+     }
+ 
+     const reserved = cargoCustody.reserveNearestContainer({
+       scene,
+-      contract,
++      contract: identityContract,
+       referenceEntity: centerTarget,
+     }, runtimeOptions.nowMs);
+     if (!reserved || reserved.success !== true || !reserved.data || !reserved.data.manifest) {
+@@ -229,7 +349,7 @@ function createIndustrialHirelingRuntime(options = {}) {
+       return {
+         success: true,
+         data: {
+-          contract,
++          contract: identityContract,
+           manifest,
+           reused: true,
+           inTransit: true,
+@@ -246,23 +366,35 @@ function createIndustrialHirelingRuntime(options = {}) {
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_JETCAN_NOT_FOUND" };
+     }
+     if (typeof miningOperations.destroyManagedMiningFleetsByOwner === "function") {
+-      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++      miningOperations.destroyManagedMiningFleetsByOwner({
++        ...ownerOptions,
++        reason: "replace_stale_runtime",
++      });
+     }
+     if (typeof miningOperations.spawnManagedMiningHauler !== "function") {
+       cargoCustody.cancelReservation(manifest.manifestID, runtimeOptions.nowMs);
+       return { success: false, errorMsg: "INDUSTRIAL_HIRELING_HAULER_RUNTIME_UNAVAILABLE" };
+     }
++    const reservation = reservePhysicalShip(identityContract, scene.systemID);
++    if (!reservation.success) {
++      cargoCustody.cancelReservation(manifest.manifestID, runtimeOptions.nowMs);
++      return reservation;
++    }
+     const spawned = miningOperations.spawnManagedMiningHauler(scene, {
+       ...ownerOptions,
+       source: "industrial_hireling",
+-      createdByCharacterID: contract.ownerCharacterID,
++      createdByCharacterID: identityContract.ownerCharacterID,
+       targetShipID: playerShipID,
+       centerTarget,
+       externalContainerID: manifest.sourceContainerID,
+       externalManifestID: manifest.manifestID,
+       physicalShipLimit: 1,
+-      cargoOwnerID: contract.ownerCharacterID,
+-      cargoCorporationID: toPositiveInt(contract.ownerCorporationID, 0),
++      cargoOwnerID: identityContract.ownerCharacterID,
++      cargoCorporationID: toPositiveInt(identityContract.ownerCorporationID, 0),
++      pilotIdentity: identityResult.data.pilot,
++      livingUniverseActorID: identityResult.data.actorID,
++      managedRole: ROLE.HAULER,
++      onManagedFleetDestroyed: buildManagedCleanup(identityContract),
+       externalContainerCollector(collection) {
+         if (toPositiveInt(collection && collection.containerID, 0) !== manifest.sourceContainerID) {
+           return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CARGO_SOURCE_MISMATCH" };
+@@ -274,6 +406,7 @@ function createIndustrialHirelingRuntime(options = {}) {
+       },
+     });
+     if (!spawned || spawned.success !== true || !spawned.data || !spawned.data.fleetRecord) {
++      releasePhysicalShip(identityContract);
+       cargoCustody.cancelReservation(manifest.manifestID, runtimeOptions.nowMs);
+       return spawned || { success: false, errorMsg: "INDUSTRIAL_HIRELING_HAULER_SPAWN_FAILED" };
+     }
+@@ -283,18 +416,22 @@ function createIndustrialHirelingRuntime(options = {}) {
+       ? scene.getEntityByID(entityIDs[0])
+       : null;
+     const bound = contractService.setRuntimeBinding({
+-      ownerCharacterID: contract.ownerCharacterID,
+-      contractID: contract.contractID,
++      ownerCharacterID: identityContract.ownerCharacterID,
++      contractID: identityContract.contractID,
+       runtimeFleetID: fleetRecord.fleetID,
+       runtimeEntityIDs: entityIDs,
+       pilotIdentityID: toPositiveInt(
+-        firstEntity && (firstEntity.pilotCharacterID || firstEntity.characterID),
+-        toPositiveInt(contract.pilotIdentityID, 0),
++        identityResult.data.pilot.characterID,
++        toPositiveInt(identityContract.pilotIdentityID, 0),
+       ),
+-      shipIdentityID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
++      runtimeShipItemID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
+     }, runtimeOptions.nowMs);
+     if (!bound || bound.success !== true) {
+-      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++      miningOperations.destroyManagedMiningFleetsByOwner({
++        ...ownerOptions,
++        reason: "bind_failed",
++      });
++      releasePhysicalShip(identityContract);
+       cargoCustody.cancelReservation(manifest.manifestID, runtimeOptions.nowMs);
+       return bound || { success: false, errorMsg: "INDUSTRIAL_HIRELING_BIND_FAILED" };
+     }
+diff --git a/server/src/services/industrialHirelings/industrialHirelingScheduler.js b/server/src/services/industrialHirelings/industrialHirelingScheduler.js
+index ff4c573..cee4283 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingScheduler.js
++++ b/server/src/services/industrialHirelings/industrialHirelingScheduler.js
+@@ -21,19 +21,28 @@ function getDefaultCargoCustodyService() {
+   return require("./industrialHirelingCargoCustody").getDefaultCargoCustodyService();
+ }
+ 
++function getDefaultContractService() {
++  return require("./industrialHirelingContracts").getDefaultContractService();
++}
++
++function getDefaultHirelingRuntime() {
++  return require("./industrialHirelingRuntime").getDefaultIndustrialHirelingRuntime();
++}
++
+ function createIndustrialHirelingScheduler(options = {}) {
+   const config = options.config || getDefaultConfig();
+   const now = typeof options.now === "function" ? options.now : Date.now;
+   const setIntervalFn = options.setIntervalFn || setInterval;
+   const clearIntervalFn = options.clearIntervalFn || clearInterval;
+   let cargoCustody = options.cargoCustody || null;
++  let contractService = options.contractService || null;
++  let hirelingRuntime = options.hirelingRuntime || null;
+   let timer = null;
+   let passRunning = false;
+ 
+   function isEnabled() {
+     return config.livingUniverseEnabled === true &&
+-      config.industrialHirelingsEnabled === true &&
+-      config.industrialHirelingsHaulingEnabled === true;
++      config.industrialHirelingsEnabled === true;
+   }
+ 
+   function runPass() {
+@@ -42,10 +51,31 @@ function createIndustrialHirelingScheduler(options = {}) {
+     }
+     passRunning = true;
+     try {
++      const nowMs = now();
++      const maxJobs = Math.max(
++        1,
++        Math.trunc(Number(config.industrialHirelingsMaxJobsPerPass) || 4),
++      );
+       if (!cargoCustody) cargoCustody = getDefaultCargoCustodyService();
+-      return cargoCustody.reconcileDueManifests(now(), {
+-        maxJobs: Math.max(1, Math.trunc(Number(config.industrialHirelingsMaxJobsPerPass) || 4)),
++      if (!contractService) contractService = getDefaultContractService();
++      if (!hirelingRuntime) hirelingRuntime = getDefaultHirelingRuntime();
++      const cargoResult = cargoCustody.reconcileDueManifests(nowMs, { maxJobs });
++      const expiryResult = contractService.reconcileExpired(nowMs, {
++        maxJobs,
++        beforeArchive(contract, atMs) {
++          return hirelingRuntime.standDown(null, contract, { nowMs: atMs });
++        },
+       });
++      return {
++        success: Boolean(
++          cargoResult && cargoResult.success === true &&
++          expiryResult && expiryResult.success === true
++        ),
++        data: {
++          cargo: cargoResult && cargoResult.data || null,
++          expiry: expiryResult && expiryResult.data || null,
++        },
++      };
+     } catch (error) {
+       reportSchedulerError(error);
+       return {
+diff --git a/server/src/services/mining/miningNpcOperations.js b/server/src/services/mining/miningNpcOperations.js
+index 2f5bad4..71a404d 100644
+--- a/server/src/services/mining/miningNpcOperations.js
++++ b/server/src/services/mining/miningNpcOperations.js
+@@ -2168,6 +2168,11 @@ function createMiningFleetRecord(options = {}) {
+     externalManifestID: String(options.externalManifestID || "").trim() || null,
+     externalCollectionError: null,
+     nextExternalCollectionAttemptAtMs: 0,
++    onManagedFleetDestroyed:
++      typeof options.onManagedFleetDestroyed === "function"
++        ? options.onManagedFleetDestroyed
++        : null,
++    managedResourcesReleased: false,
+     startupKey: String(options.startupKey || "").trim() || null,
+     createdByCharacterID: normalizePositiveInteger(options.createdByCharacterID, 0),
+     systemID: normalizePositiveInteger(options.systemID, 0),
+@@ -2285,6 +2290,29 @@ function getMiningFleetsForSystem(systemID) {
+   return fleets;
+ }
+ 
++function releaseManagedFleetResources(fleetRecord, reason) {
++  if (!fleetRecord || fleetRecord.managedResourcesReleased === true) {
++    return;
++  }
++  fleetRecord.managedResourcesReleased = true;
++  if (typeof fleetRecord.onManagedFleetDestroyed !== "function") {
++    return;
++  }
++  try {
++    fleetRecord.onManagedFleetDestroyed({
++      fleetID: fleetRecord.fleetID,
++      operatorKind: fleetRecord.operatorKind,
++      operatorID: fleetRecord.operatorID,
++      reason: String(reason || "removed"),
++    });
++  } catch (error) {
++    log.error(
++      `[MiningFleet] managed cleanup callback failed fleet=${fleetRecord.fleetID}: ` +
++      String(error && error.message || error),
++    );
++  }
++}
++
+ function pruneMiningFleet(fleetRecord) {
+   if (!fleetRecord) {
+     return null;
+@@ -2314,6 +2342,7 @@ function pruneMiningFleet(fleetRecord) {
+     fleetRecord.haulerEntityIDs.length === 0 &&
+     fleetRecord.responseEntityIDs.length === 0
+   ) {
++    releaseManagedFleetResources(fleetRecord, "entities_missing");
+     miningFleetStateByID.delete(fleetRecord.fleetID);
+     return null;
+   }
+@@ -2768,6 +2797,30 @@ function spawnResponseWingForFleet(scene, fleetRecord, aggressorEntity, response
+   };
+ }
+ 
++function adoptManagedPilotIdentity(scene, entityIDs, options = {}) {
++  const identity = options.pilotIdentity && typeof options.pilotIdentity === "object"
++    ? options.pilotIdentity
++    : null;
++  const pilotCharacterID = normalizePositiveInteger(
++    identity && identity.characterID,
++    0,
++  );
++  if (!scene || pilotCharacterID <= 0) return;
++  const pilotName = String(identity.characterName || "Industrial Hireling").trim();
++  const actorID = String(options.livingUniverseActorID || "").trim();
++  for (const entityID of Array.isArray(entityIDs) ? entityIDs : []) {
++    const entity = typeof scene.getEntityByID === "function"
++      ? scene.getEntityByID(entityID)
++      : null;
++    if (!entity) continue;
++    entity.npcPilotCharacterID = pilotCharacterID;
++    entity.livingUniverseActorID = actorID || null;
++    entity.npcRole = String(options.managedRole || entity.npcRole || "industrial");
++    entity.itemName = pilotName;
++    entity.slimName = pilotName;
++  }
++}
++
+ function spawnManagedMiningFleet(scene, options = {}) {
+   const operatorKind = String(options.operatorKind || "").trim();
+   const operatorID = String(options.operatorID || "").trim();
+@@ -2783,6 +2836,11 @@ function spawnManagedMiningFleet(scene, options = {}) {
+   if (!spawnResult.success || !spawnResult.data) {
+     return spawnResult;
+   }
++  adoptManagedPilotIdentity(
++    scene,
++    [...spawnResult.data.minerEntityIDs, ...spawnResult.data.haulerEntityIDs],
++    options,
++  );
+   const fleetRecord = createMiningFleetRecord({
+     ...options,
+     source: String(options.source || "managed"),
+@@ -2843,6 +2901,7 @@ function spawnManagedMiningHauler(scene, options = {}) {
+     return spawnResult;
+   }
+   const haulerEntityIDs = buildSpawnResultEntityIDs(spawnResult);
++  adoptManagedPilotIdentity(scene, haulerEntityIDs, options);
+   for (const entityID of haulerEntityIDs) {
+     applyPassiveMiningFleetOverrides(entityID, {
+       movementMode: "approach",
+@@ -2915,6 +2974,7 @@ function destroyManagedMiningFleet(fleetID, options = {}) {
+     return { success: false, errorMsg: "MANAGED_MINING_OWNER_MISMATCH" };
+   }
+   const destroyedCount = destroyFleetEntities(fleetRecord);
++  releaseManagedFleetResources(fleetRecord, options.reason || "managed_destroy");
+   miningFleetStateByID.delete(normalizedFleetID);
+   return {
+     success: true,
+@@ -2936,7 +2996,11 @@ function destroyManagedMiningFleetsByOwner(options = {}) {
+     .map((fleetRecord) => fleetRecord.fleetID);
+   let destroyedCount = 0;
+   for (const fleetID of fleetIDs) {
+-    const result = destroyManagedMiningFleet(fleetID, { operatorKind, operatorID });
++    const result = destroyManagedMiningFleet(fleetID, {
++      operatorKind,
++      operatorID,
++      reason: options.reason,
++    });
+     if (result && result.success === true) {
+       destroyedCount += Math.max(0, toInt(result.data && result.data.destroyedCount, 0));
+     }
+@@ -3772,6 +3836,7 @@ function tickMiningFleet(scene, fleetRecord, now, hooks) {
+   if (fleetRecord.state === "external_hauling") {
+     if (now >= toFiniteNumber(fleetRecord.haulCompleteAtMs, 0)) {
+       destroyFleetEntities(fleetRecord);
++      releaseManagedFleetResources(fleetRecord, "external_departure");
+       miningFleetStateByID.delete(fleetRecord.fleetID);
+     }
+     return;
+@@ -4077,6 +4142,9 @@ module.exports = {
+     processOnGridMiningSupport,
+     routeMinerCargoToJetcans,
+     clearState() {
++      for (const fleetRecord of miningFleetStateByID.values()) {
++        releaseManagedFleetResources(fleetRecord, "test_clear");
++      }
+       miningFleetStateByID.clear();
+       startupSceneSeedSet.clear();
+       nextMiningFleetID = 1;

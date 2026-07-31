@@ -1,0 +1,1147 @@
+diff --git a/server/package.json b/server/package.json
+index ffe151d..580b1c0 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -34,6 +34,7 @@
+     "verify:live-event-operator": "node scripts/verifyLiveEventOperator.js",
+     "verify:industrial-mining-event": "node scripts/verifyIndustrialMiningEventHandler.js",
+     "verify:industrial-hirelings": "node scripts/verifyIndustrialHirelingContracts.js",
++    "verify:x-command": "node scripts/verifyXCommandBridge.js",
+     "verify:living-mining-economy": "node scripts/verifyLivingMiningEconomy.js",
+     "verify:living-industry-economy": "node scripts/verifyLivingIndustryEconomy.js",
+     "verify:living-industrial-workforce": "node scripts/verifyLivingIndustrialWorkforce.js",
+diff --git a/server/scripts/verifyXCommandBridge.js b/server/scripts/verifyXCommandBridge.js
+new file mode 100644
+index 0000000..1071348
+--- /dev/null
++++ b/server/scripts/verifyXCommandBridge.js
+@@ -0,0 +1,127 @@
++"use strict";
++
++const assert = require("assert");
++const path = require("path");
++
++const {
++  createAuthStore,
++  parseToken,
++} = require(path.join(__dirname, "../src/services/xCommand/xCommandAuth"));
++const {
++  parseConfiguredUrl,
++} = require(path.join(__dirname, "../src/services/xCommand/xCommandChatCommand"));
++const {
++  buildModuleManifest,
++} = require(path.join(__dirname, "../src/services/xCommand/xCommandRegistry"));
++const {
++  sanitizeContract,
++} = require(path.join(__dirname, "../src/services/xCommand/xCommandIndustrialAdapter"));
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function createMemoryRepo() {
++  const tables = {};
++  function segments(pathArg) {
++    return String(pathArg || "/").split("/").filter(Boolean);
++  }
++  function read(table, pathArg) {
++    let value = tables[table];
++    for (const segment of segments(pathArg)) {
++      value = value && typeof value === "object" ? value[segment] : undefined;
++    }
++    return { success: true, data: clone(value) };
++  }
++  function write(table, pathArg, value) {
++    if (!tables[table]) tables[table] = {};
++    const keys = segments(pathArg);
++    let target = tables[table];
++    for (const key of keys.slice(0, -1)) {
++      if (!target[key] || typeof target[key] !== "object") target[key] = {};
++      target = target[key];
++    }
++    target[keys[keys.length - 1]] = clone(value);
++    return { success: true, data: clone(value) };
++  }
++  function remove(table, pathArg) {
++    const keys = segments(pathArg);
++    let target = tables[table];
++    for (const key of keys.slice(0, -1)) {
++      if (!target || typeof target !== "object") return { success: true };
++      target = target[key];
++    }
++    if (target && typeof target === "object") delete target[keys[keys.length - 1]];
++    return { success: true };
++  }
++  return { read, remove, write };
++}
++
++function verifyPersistentCharacterLinks() {
++  const nowMs = 1_000_000;
++  const auth = createAuthStore({
++    repo: createMemoryRepo(),
++    config: { xCommandSessionHours: 1 },
++  });
++  const first = auth.issueForCharacter({ characterID: 9001, characterName: "Test Pilot" }, nowMs);
++  assert.strictEqual(first.success, true);
++  assert.ok(parseToken(first.data.token));
++  assert.strictEqual(auth.verify(first.data.token, nowMs + 1000).success, true);
++  assert.strictEqual(auth.getCharacterStatus(9001, nowMs + 1000).linked, true);
++
++  const second = auth.issueForCharacter({ characterID: 9001, characterName: "Test Pilot" }, nowMs + 2000);
++  assert.strictEqual(second.success, true);
++  assert.notStrictEqual(second.data.token, first.data.token);
++  assert.strictEqual(auth.verify(first.data.token, nowMs + 3000).success, false);
++  assert.strictEqual(auth.verify(second.data.token, nowMs + 3000).success, true);
++  assert.strictEqual(auth.verify(`${second.data.token}x`, nowMs + 3000).success, false);
++  assert.strictEqual(auth.verify(second.data.token, nowMs + 3_700_000).errorMsg, "X_COMMAND_TOKEN_EXPIRED");
++}
++
++function verifyUrlPolicy() {
++  assert.strictEqual(parseConfiguredUrl("https://command.example/", "ui").success, true);
++  assert.strictEqual(parseConfiguredUrl("http://127.0.0.1:26500/", "api").success, true);
++  assert.strictEqual(parseConfiguredUrl("http://command.example/", "ui").success, false);
++  assert.strictEqual(parseConfiguredUrl("", "ui").success, false);
++}
++
++function verifyModuleGates() {
++  const connected = buildModuleManifest({
++    xCommandEnabled: true,
++    xCommandIndustrialEnabled: true,
++    livingUniverseEnabled: true,
++    industrialHirelingsEnabled: true,
++  });
++  const industrial = connected.find((entry) => entry.id === "industrial");
++  const logistics = connected.find((entry) => entry.id === "logistics");
++  const mercenaries = connected.find((entry) => entry.id === "mercenaries");
++  assert.strictEqual(industrial.state, "connected");
++  assert.strictEqual(logistics.state, "partial");
++  assert.strictEqual(mercenaries.state, "planned");
++
++  const disabled = buildModuleManifest({ xCommandEnabled: false });
++  assert.strictEqual(disabled.find((entry) => entry.id === "industrial").enabled, false);
++}
++
++function verifyContractSanitizer() {
++  const safe = sanitizeContract({
++    contractID: "industrial-hireling-00000001",
++    serial: 1,
++    role: "miner",
++    state: "active",
++    order: "support_mining",
++    pilotName: "Sela Tori",
++    shipName: "Quiet Resolve",
++    shipTypeID: 17478,
++    tokenHash: "must-not-leak",
++  });
++  assert.strictEqual(safe.shipTypeID, 17478);
++  assert.strictEqual(Object.prototype.hasOwnProperty.call(safe, "tokenHash"), false);
++}
++
++verifyPersistentCharacterLinks();
++verifyUrlPolicy();
++verifyModuleGates();
++verifyContractSanitizer();
++
++console.log("X Command bridge verification passed.");
+diff --git a/server/src/_secondary/xCommand/server.js b/server/src/_secondary/xCommand/server.js
+new file mode 100644
+index 0000000..1a3928c
+--- /dev/null
++++ b/server/src/_secondary/xCommand/server.js
+@@ -0,0 +1,265 @@
++"use strict";
++
++const http = require("http");
++const path = require("path");
++
++const config = require(path.join(__dirname, "../../config"));
++const log = require(path.join(__dirname, "../../utils/logger"));
++const sessionRegistry = require(path.join(__dirname, "../../services/chat/sessionRegistry"));
++const { getDefaultAuthStore } = require(path.join(
++  __dirname,
++  "../../services/xCommand/xCommandAuth",
++));
++const { buildModuleManifest } = require(path.join(
++  __dirname,
++  "../../services/xCommand/xCommandRegistry",
++));
++const industrialAdapter = require(path.join(
++  __dirname,
++  "../../services/xCommand/xCommandIndustrialAdapter",
++));
++
++const MAX_BODY_BYTES = 32 * 1024;
++const POST_WINDOW_MS = 5000;
++const POST_LIMIT = 10;
++const postWindows = new Map();
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function normalizeOrigin(value) {
++  try {
++    return new URL(String(value || "").trim()).origin;
++  } catch {
++    return "";
++  }
++}
++
++function getAllowedOrigins() {
++  const origins = new Set();
++  const configuredInterface = normalizeOrigin(config.xCommandPublicUrl);
++  if (configuredInterface) origins.add(configuredInterface);
++  String(config.xCommandAllowedOrigins || "")
++    .split(",")
++    .map(normalizeOrigin)
++    .filter(Boolean)
++    .forEach((origin) => origins.add(origin));
++  return origins;
++}
++
++function setCorsHeaders(req, res) {
++  const origin = normalizeOrigin(req.headers.origin);
++  if (!origin) return true;
++  if (!getAllowedOrigins().has(origin)) return false;
++  res.setHeader("access-control-allow-origin", origin);
++  res.setHeader("vary", "Origin");
++  res.setHeader("access-control-allow-headers", "authorization,content-type");
++  res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
++  res.setHeader("access-control-max-age", "600");
++  return true;
++}
++
++function sendJson(res, statusCode, payload) {
++  const body = JSON.stringify(payload);
++  res.writeHead(statusCode, {
++    "content-type": "application/json; charset=utf-8",
++    "content-length": Buffer.byteLength(body),
++    "cache-control": "no-store",
++    "x-content-type-options": "nosniff",
++  });
++  res.end(body);
++}
++
++function sendError(res, statusCode, code, message) {
++  sendJson(res, statusCode, {
++    success: false,
++    error: { code, message },
++  });
++}
++
++function getBearerToken(req) {
++  const match = String(req.headers.authorization || "").match(/^Bearer\s+(.+)$/i);
++  return match ? match[1].trim() : "";
++}
++
++function readJsonBody(req) {
++  return new Promise((resolve, reject) => {
++    let size = 0;
++    let failed = false;
++    const chunks = [];
++    req.on("data", (chunk) => {
++      if (failed) return;
++      size += chunk.length;
++      if (size > MAX_BODY_BYTES) {
++        failed = true;
++        reject(Object.assign(new Error("Request body is too large."), { code: "BODY_TOO_LARGE" }));
++        return;
++      }
++      chunks.push(chunk);
++    });
++    req.on("end", () => {
++      if (failed) return;
++      if (chunks.length === 0) {
++        resolve({});
++        return;
++      }
++      try {
++        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
++        resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
++      } catch {
++        reject(Object.assign(new Error("Request body is not valid JSON."), { code: "JSON_INVALID" }));
++      }
++    });
++    req.on("error", reject);
++  });
++}
++
++function checkPostRateLimit(tokenID, nowMs = Date.now()) {
++  const key = String(tokenID || "");
++  const now = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++  let window = postWindows.get(key);
++  if (!window || now - window.startedAtMs >= POST_WINDOW_MS) {
++    window = { startedAtMs: now, count: 0 };
++    postWindows.set(key, window);
++  }
++  window.count += 1;
++  return window.count <= POST_LIMIT;
++}
++
++function buildCharacterSnapshot(authRecord) {
++  const characterID = toPositiveInt(authRecord && authRecord.characterID, 0);
++  const session = sessionRegistry.findSessionByCharacterID(characterID);
++  return {
++    characterID,
++    characterName: String(
++      session && (session.characterName || session.charname) ||
++      authRecord && authRecord.characterName ||
++      `Character ${characterID}`,
++    ),
++    ...industrialAdapter.getSessionLocation(session),
++  };
++}
++
++async function handleRequest(req, res) {
++  if (!setCorsHeaders(req, res)) {
++    sendError(res, 403, "ORIGIN_NOT_ALLOWED", "This browser origin is not allowed to use X Command.");
++    return;
++  }
++  if (req.method === "OPTIONS") {
++    res.writeHead(204, { "cache-control": "no-store" });
++    res.end();
++    return;
++  }
++  const requestUrl = new URL(req.url || "/", "http://x-command.local");
++  if (req.method === "GET" && requestUrl.pathname === "/health") {
++    sendJson(res, 200, {
++      success: true,
++      service: "x-command",
++      version: 1,
++      modules: buildModuleManifest(),
++    });
++    return;
++  }
++  if (!requestUrl.pathname.startsWith("/api/v1/")) {
++    sendError(res, 404, "NOT_FOUND", "X Command endpoint not found.");
++    return;
++  }
++
++  const authResult = getDefaultAuthStore().verify(getBearerToken(req));
++  if (!authResult || authResult.success !== true) {
++    const expired = authResult && authResult.errorMsg === "X_COMMAND_TOKEN_EXPIRED";
++    sendError(res, 401, expired ? "TOKEN_EXPIRED" : "TOKEN_INVALID", expired
++      ? "This character link expired. Use /x in game for a fresh link."
++      : "This character link is invalid. Use /x in game for a fresh link.");
++    return;
++  }
++  const authRecord = authResult.data;
++  const characterID = toPositiveInt(authRecord.characterID, 0);
++
++  if (req.method === "GET" && requestUrl.pathname === "/api/v1/session") {
++    const industrial = industrialAdapter.listForCharacter(characterID);
++    sendJson(res, 200, {
++      success: true,
++      data: {
++        character: buildCharacterSnapshot(authRecord),
++        modules: buildModuleManifest(),
++        industrial: industrial && industrial.success === true ? industrial.data : null,
++        serverTimeMs: Date.now(),
++      },
++    });
++    return;
++  }
++
++  if (req.method === "GET" && requestUrl.pathname === "/api/v1/industrial") {
++    const result = industrialAdapter.listForCharacter(characterID);
++    if (!result || result.success !== true) {
++      sendError(res, 409, result && result.errorMsg || "INDUSTRIAL_UNAVAILABLE", "Industrial crew state is unavailable.");
++      return;
++    }
++    sendJson(res, 200, { success: true, data: result.data });
++    return;
++  }
++
++  if (req.method === "POST" && requestUrl.pathname === "/api/v1/industrial/action") {
++    if (!checkPostRateLimit(authRecord.tokenID)) {
++      sendError(res, 429, "RATE_LIMITED", "Too many orders were issued at once. Wait a few seconds.");
++      return;
++    }
++    let body;
++    try {
++      body = await readJsonBody(req);
++    } catch (error) {
++      sendError(res, error && error.code === "BODY_TOO_LARGE" ? 413 : 400, error.code || "BODY_INVALID", error.message);
++      return;
++    }
++    const result = industrialAdapter.performAction(characterID, body.action, body);
++    if (!result || result.success !== true) {
++      const offline = result && result.errorMsg === "X_COMMAND_CHARACTER_OFFLINE";
++      sendError(res, offline ? 409 : 400, result && result.errorMsg || "ORDER_REJECTED", String(result && result.message || "EveJS rejected the order."));
++      return;
++    }
++    sendJson(res, 200, { success: true, message: result.message, data: result.data });
++    return;
++  }
++
++  sendError(res, 404, "NOT_FOUND", "X Command endpoint not found.");
++}
++
++let server = null;
++function startServer() {
++  if (server) return server;
++  const host = String(config.xCommandApiBindHost || "127.0.0.1").trim() || "127.0.0.1";
++  const port = Math.max(1, Math.min(65535, toPositiveInt(config.xCommandApiPort, 26500)));
++  server = http.createServer((req, res) => {
++    Promise.resolve(handleRequest(req, res)).catch((error) => {
++      log.err(`[XCommand] request failed: ${error && error.message || error}`);
++      if (!res.headersSent) sendError(res, 500, "SERVER_ERROR", "X Command could not complete the request.");
++      else res.end();
++    });
++  });
++  server.on("error", (error) => {
++    log.err(`[XCommand] server error on ${host}:${port}: ${error.message}`);
++  });
++  server.listen(port, host, () => {
++    log.info(`[XCommand] API listening on http://${host}:${port}`);
++  });
++  return server;
++}
++
++module.exports = {
++  enabled: config.xCommandEnabled === true,
++  serviceName: "xCommandServer",
++  exec() {
++    startServer();
++  },
++  __testHooks: {
++    buildCharacterSnapshot,
++    checkPostRateLimit,
++    getAllowedOrigins,
++    handleRequest,
++    normalizeOrigin,
++    setCorsHeaders,
++  },
++};
+diff --git a/server/src/config/index.js b/server/src/config/index.js
+index 47db575..fed0c3f 100644
+--- a/server/src/config/index.js
++++ b/server/src/config/index.js
+@@ -2593,6 +2593,83 @@ const CONFIG_ENTRY_DEFINITIONS = [
+       "Maximum distance from the employer ship at which the nearest employer-owned jetcan may be assigned to a hauler.",
+     validValues: "Integer meters from 2500 through 1000000.",
+   },
++  {
++    key: "xCommandEnabled",
++    defaultValue: false,
++    envVar: "EVEJS_X_COMMAND_ENABLED",
++    envType: "boolean",
++    description: [
++      "Master switch for the optional X Command web bridge.",
++      "The bridge is request-driven and never runs work inside the space tick.",
++    ],
++    validValues: "true or false.",
++  },
++  {
++    key: "xCommandApiBindHost",
++    defaultValue: "127.0.0.1",
++    envVar: "EVEJS_X_COMMAND_API_BIND_HOST",
++    envType: "string",
++    description:
++      "Bind address for the X Command API. Keep loopback when a VPS reverse proxy provides public HTTPS.",
++    validValues: 'Host name or IP string such as "127.0.0.1".',
++  },
++  {
++    key: "xCommandApiPort",
++    defaultValue: 26500,
++    envVar: "EVEJS_X_COMMAND_API_PORT",
++    envType: "number",
++    minValue: 1,
++    maxValue: 65535,
++    description: "Loopback HTTP port used by the X Command API service.",
++    validValues: "Integer TCP port from 1 through 65535.",
++  },
++  {
++    key: "xCommandPublicUrl",
++    defaultValue: "",
++    envVar: "EVEJS_X_COMMAND_PUBLIC_URL",
++    envType: "string",
++    description:
++      "Public HTTPS URL of the X Command interface placed in the one-click in-game link.",
++    validValues: 'Empty or an absolute HTTPS URL such as "https://command.example.com/".',
++  },
++  {
++    key: "xCommandApiPublicUrl",
++    defaultValue: "",
++    envVar: "EVEJS_X_COMMAND_API_PUBLIC_URL",
++    envType: "string",
++    description:
++      "Public HTTPS URL of the reverse-proxied X Command API embedded in character links.",
++    validValues: 'Empty or an absolute HTTPS URL such as "https://command-api.example.com/".',
++  },
++  {
++    key: "xCommandAllowedOrigins",
++    defaultValue: "",
++    envVar: "EVEJS_X_COMMAND_ALLOWED_ORIGINS",
++    envType: "string",
++    description:
++      "Comma-separated browser origins allowed to call the X Command API. The configured interface origin is allowed automatically.",
++    validValues: "Empty or a comma-separated list of absolute HTTP(S) origins.",
++  },
++  {
++    key: "xCommandSessionHours",
++    defaultValue: 720,
++    envVar: "EVEJS_X_COMMAND_SESSION_HOURS",
++    envType: "number",
++    minValue: 1,
++    maxValue: 8760,
++    description:
++      "Lifetime of a one-click character link. Issuing or resetting a link revokes earlier links for that character.",
++    validValues: "Integer hours from 1 through 8760.",
++  },
++  {
++    key: "xCommandIndustrialEnabled",
++    defaultValue: true,
++    envVar: "EVEJS_X_COMMAND_INDUSTRIAL_ENABLED",
++    envType: "boolean",
++    description:
++      "Exposes the industrial hireling adapter through X Command when its own master switches are enabled.",
++    validValues: "true or false.",
++  },
+   {
+     key: "liveEventsEnabled",
+     defaultValue: false,
+diff --git a/server/src/gameStore/index.js b/server/src/gameStore/index.js
+index 03bcdef..ce67cc3 100644
+--- a/server/src/gameStore/index.js
++++ b/server/src/gameStore/index.js
+@@ -167,6 +167,7 @@ const RECOVERABLE_EMPTY_TABLES = new Set([
+   "npcRuntimeState",
+   "liveEventRuntime",
+   "industrialHirelingContracts",
++  "xCommandAuth",
+   "npcControlState",
+   "npcEntities",
+   "npcModules",
+@@ -296,6 +297,7 @@ const SQLITE_TABLES = new Set([
+   "chatBacklog",
+   "contractRuntime",
+   "industrialHirelingContracts",
++  "xCommandAuth",
+   "liveEventRuntime",
+ ]);
+ const SQLITE_DB_PATH = path.resolve(DATA_DIR, "..", "gamestore.sqlite");
+diff --git a/server/src/gameStore/sqliteStore.js b/server/src/gameStore/sqliteStore.js
+index b2d17f6..c4ef783 100644
+--- a/server/src/gameStore/sqliteStore.js
++++ b/server/src/gameStore/sqliteStore.js
+@@ -54,6 +54,7 @@ const ROW_GROUPS = {
+   notifications: ["boxes"],
+   miningRuntimeState: ["systems"],
+   industrialHirelingContracts: ["contracts", "archive"],
++  xCommandAuth: ["sessions", "characters"],
+   liveEventRuntime: ["events", "transactions", "archive"],
+   wormholeRuntimeState: ["pairsByID", "staticSlotsByKey", "polarizationByCharacter"],
+   alliances: ["records"],
+diff --git a/server/src/gameStore/tableOwnership.js b/server/src/gameStore/tableOwnership.js
+index 3fefdf1..69158d6 100644
+--- a/server/src/gameStore/tableOwnership.js
++++ b/server/src/gameStore/tableOwnership.js
+@@ -146,6 +146,12 @@ define(["industrialHirelingContracts"], {
+   confidence: CONFIDENCE.SCANNER,
+   note: "Persistent player-to-NPC industrial employment contracts, orders, and bounded history.",
+ });
++define(["xCommandAuth"], {
++  tier: TIERS.RUNTIME,
++  domain: "service:xCommand",
++  confidence: CONFIDENCE.SCANNER,
++  note: "Persistent hashed one-click browser sessions for the optional X Command bridge.",
++});
+ define(["corporationBills"], {
+   tier: TIERS.RUNTIME, domain: "service:account", confidence: CONFIDENCE.SCANNER,
+ });
+diff --git a/server/src/services/chat/chatCommands.js b/server/src/services/chat/chatCommands.js
+index ee915f6..12d71fb 100644
+--- a/server/src/services/chat/chatCommands.js
++++ b/server/src/services/chat/chatCommands.js
+@@ -272,6 +272,12 @@ const {
+   __dirname,
+   "../industrialHirelings/industrialHirelingCommand",
+ ));
++const {
++  executeXCommandChatCommand,
++} = require(path.join(
++  __dirname,
++  "../xCommand/xCommandChatCommand",
++));
+ const {
+   handleOrcaCommand: executeOrcaCommand,
+   handleProbeCommand: executeProbeCommand,
+@@ -362,6 +368,8 @@ const AVAILABLE_SLASH_COMMANDS = [
+   "heal",
+   "hireling",
+   "hirelings",
++  "x",
++  "xcommand",
+   "help",
+   "item",
+   "iteminfo",
+@@ -521,6 +529,7 @@ const COMMANDS_HELP_TEXT = [
+   "/population [status|depart|reset|conflicts|battle|rescue]",
+   "/economy [status|jobs|stations|orders|industry]",
+   "/hireling [status|hire|order|destination|pause|resume|dismiss]",
++  "/x [open|status|reset]",
+   "/event [status|list|telemetry|definitions|spawn|advance|despawn] (GM/content/programmer)",
+   "/miningreset",
+   "/miningstatus",
+@@ -10769,6 +10778,11 @@ function executeChatCommand(session, rawMessage, chatHub, options = {}) {
+     return handledResult(chatHub, session, options, result.message);
+   }
+ 
++  if (command === "x" || command === "xcommand") {
++    const result = executeXCommandChatCommand(session, argumentText);
++    return handledResult(chatHub, session, options, result.message);
++  }
++
+   if (command === "dock") {
+     return handleHomeDock(session, chatHub, options);
+   }
+diff --git a/server/src/services/xCommand/xCommandAuth.js b/server/src/services/xCommand/xCommandAuth.js
+new file mode 100644
+index 0000000..ecd4823
+--- /dev/null
++++ b/server/src/services/xCommand/xCommandAuth.js
+@@ -0,0 +1,218 @@
++"use strict";
++
++const crypto = require("crypto");
++const path = require("path");
++
++const config = require(path.join(__dirname, "../../config"));
++const {
++  createTableRepository,
++} = require(path.join(__dirname, "../../gameStore/tableRepository"));
++
++const TABLE_NAME = "xCommandAuth";
++const TOKEN_PREFIX = "xc1";
++const LAST_USED_WRITE_INTERVAL_MS = 5 * 60 * 1000;
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function hashToken(tokenID, secret) {
++  return crypto
++    .createHash("sha256")
++    .update(`${tokenID}:${secret}`, "utf8")
++    .digest("hex");
++}
++
++function safeHashEqual(left, right) {
++  const leftBuffer = Buffer.from(String(left || ""), "hex");
++  const rightBuffer = Buffer.from(String(right || ""), "hex");
++  return leftBuffer.length > 0 &&
++    leftBuffer.length === rightBuffer.length &&
++    crypto.timingSafeEqual(leftBuffer, rightBuffer);
++}
++
++function parseToken(token) {
++  const match = String(token || "").trim().match(/^xc1_([a-f0-9]{24})_([A-Za-z0-9_-]{43})$/);
++  return match ? { tokenID: match[1], secret: match[2] } : null;
++}
++
++function createAuthStore(options = {}) {
++  const repo = options.repo || createTableRepository("service:xCommand", {
++    strict: true,
++  });
++  const sourceConfig = options.config || config;
++
++  function read(pathArg, fallback = null) {
++    const result = repo.read(TABLE_NAME, pathArg);
++    return result && result.success === true && result.data != null
++      ? clone(result.data)
++      : clone(fallback);
++  }
++
++  function write(pathArg, value) {
++    return repo.write(TABLE_NAME, pathArg, clone(value));
++  }
++
++  function remove(pathArg) {
++    return repo.remove(TABLE_NAME, pathArg);
++  }
++
++  function revokeTokenID(tokenID) {
++    const normalizedTokenID = String(tokenID || "").trim();
++    if (!normalizedTokenID) {
++      return { success: true, data: { revoked: false } };
++    }
++    const record = read(`/sessions/${normalizedTokenID}`, null);
++    if (record && toPositiveInt(record.characterID, 0)) {
++      const current = read(`/characters/${record.characterID}`, null);
++      if (current && String(current.tokenID || "") === normalizedTokenID) {
++        remove(`/characters/${record.characterID}`);
++      }
++    }
++    const result = remove(`/sessions/${normalizedTokenID}`);
++    return result && result.success === true
++      ? { success: true, data: { revoked: Boolean(record), record } }
++      : result;
++  }
++
++  function revokeCharacter(characterID) {
++    const normalizedCharacterID = toPositiveInt(characterID, 0);
++    if (!normalizedCharacterID) {
++      return { success: false, errorMsg: "X_COMMAND_CHARACTER_REQUIRED" };
++    }
++    const indexRecord = read(`/characters/${normalizedCharacterID}`, null);
++    if (!indexRecord || !indexRecord.tokenID) {
++      return { success: true, data: { revoked: false } };
++    }
++    return revokeTokenID(indexRecord.tokenID);
++  }
++
++  function issueForCharacter(input = {}, nowMs = Date.now()) {
++    const characterID = toPositiveInt(input.characterID, 0);
++    if (!characterID) {
++      return { success: false, errorMsg: "X_COMMAND_CHARACTER_REQUIRED" };
++    }
++    revokeCharacter(characterID);
++
++    const issuedAtMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    const lifetimeHours = Math.max(
++      1,
++      Math.min(8760, toPositiveInt(sourceConfig.xCommandSessionHours, 720)),
++    );
++    const tokenID = crypto.randomBytes(12).toString("hex");
++    const secret = crypto.randomBytes(32).toString("base64url");
++    const token = `${TOKEN_PREFIX}_${tokenID}_${secret}`;
++    const record = {
++      schemaVersion: 1,
++      tokenID,
++      tokenHash: hashToken(tokenID, secret),
++      characterID,
++      characterName: String(input.characterName || `Character ${characterID}`).slice(0, 128),
++      issuedAtMs,
++      expiresAtMs: issuedAtMs + lifetimeHours * 60 * 60 * 1000,
++      lastUsedAtMs: issuedAtMs,
++    };
++    const sessionWrite = write(`/sessions/${tokenID}`, record);
++    if (!sessionWrite || sessionWrite.success !== true) {
++      return sessionWrite || { success: false, errorMsg: "X_COMMAND_AUTH_WRITE_FAILED" };
++    }
++    const indexWrite = write(`/characters/${characterID}`, {
++      tokenID,
++      characterID,
++      issuedAtMs,
++      expiresAtMs: record.expiresAtMs,
++    });
++    if (!indexWrite || indexWrite.success !== true) {
++      remove(`/sessions/${tokenID}`);
++      return indexWrite || { success: false, errorMsg: "X_COMMAND_AUTH_INDEX_WRITE_FAILED" };
++    }
++    return {
++      success: true,
++      data: {
++        token,
++        characterID,
++        characterName: record.characterName,
++        issuedAtMs,
++        expiresAtMs: record.expiresAtMs,
++      },
++    };
++  }
++
++  function verify(token, nowMs = Date.now()) {
++    const parsed = parseToken(token);
++    if (!parsed) {
++      return { success: false, errorMsg: "X_COMMAND_TOKEN_INVALID" };
++    }
++    const record = read(`/sessions/${parsed.tokenID}`, null);
++    if (!record || !safeHashEqual(record.tokenHash, hashToken(parsed.tokenID, parsed.secret))) {
++      return { success: false, errorMsg: "X_COMMAND_TOKEN_INVALID" };
++    }
++    const normalizedNowMs = Math.max(0, Math.trunc(Number(nowMs) || Date.now()));
++    if (toPositiveInt(record.expiresAtMs, 0) <= normalizedNowMs) {
++      revokeTokenID(parsed.tokenID);
++      return { success: false, errorMsg: "X_COMMAND_TOKEN_EXPIRED" };
++    }
++    if (normalizedNowMs - toPositiveInt(record.lastUsedAtMs, 0) >= LAST_USED_WRITE_INTERVAL_MS) {
++      const updated = { ...record, lastUsedAtMs: normalizedNowMs };
++      write(`/sessions/${parsed.tokenID}`, updated);
++      record.lastUsedAtMs = normalizedNowMs;
++    }
++    return { success: true, data: clone(record) };
++  }
++
++  function getCharacterStatus(characterID, nowMs = Date.now()) {
++    const normalizedCharacterID = toPositiveInt(characterID, 0);
++    const indexRecord = normalizedCharacterID
++      ? read(`/characters/${normalizedCharacterID}`, null)
++      : null;
++    if (!indexRecord || !indexRecord.tokenID) {
++      return { linked: false, characterID: normalizedCharacterID };
++    }
++    const record = read(`/sessions/${indexRecord.tokenID}`, null);
++    const expiresAtMs = toPositiveInt(record && record.expiresAtMs, 0);
++    if (!record || expiresAtMs <= Math.max(0, Math.trunc(Number(nowMs) || Date.now()))) {
++      revokeTokenID(indexRecord.tokenID);
++      return { linked: false, characterID: normalizedCharacterID };
++    }
++    return {
++      linked: true,
++      characterID: normalizedCharacterID,
++      characterName: record.characterName,
++      issuedAtMs: record.issuedAtMs,
++      expiresAtMs,
++      lastUsedAtMs: record.lastUsedAtMs,
++    };
++  }
++
++  return Object.freeze({
++    TABLE_NAME,
++    getCharacterStatus,
++    issueForCharacter,
++    parseToken,
++    revokeCharacter,
++    revokeTokenID,
++    verify,
++  });
++}
++
++let defaultStore = null;
++function getDefaultAuthStore() {
++  if (!defaultStore) {
++    defaultStore = createAuthStore();
++  }
++  return defaultStore;
++}
++
++module.exports = {
++  TABLE_NAME,
++  TOKEN_PREFIX,
++  createAuthStore,
++  getDefaultAuthStore,
++  hashToken,
++  parseToken,
++};
+diff --git a/server/src/services/xCommand/xCommandChatCommand.js b/server/src/services/xCommand/xCommandChatCommand.js
+new file mode 100644
+index 0000000..60ad485
+--- /dev/null
++++ b/server/src/services/xCommand/xCommandChatCommand.js
+@@ -0,0 +1,89 @@
++"use strict";
++
++const path = require("path");
++const config = require(path.join(__dirname, "../../config"));
++const { getDefaultAuthStore } = require(path.join(__dirname, "./xCommandAuth"));
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function parseConfiguredUrl(value, label) {
++  const raw = String(value || "").trim();
++  if (!raw) {
++    return { success: false, message: `${label} is not configured.` };
++  }
++  try {
++    const parsed = new URL(raw);
++    const localHttp = parsed.protocol === "http:" && ["localhost", "127.0.0.1", "::1"].includes(parsed.hostname);
++    if (parsed.protocol !== "https:" && !localHttp) {
++      return { success: false, message: `${label} must use HTTPS unless it is loopback-only.` };
++    }
++    return { success: true, url: parsed };
++  } catch {
++    return { success: false, message: `${label} is not a valid absolute URL.` };
++  }
++}
++
++function executeXCommandChatCommand(session, argumentText = "", options = {}) {
++  if (config.xCommandEnabled !== true) {
++    return { success: false, message: "X Command is disabled on this server." };
++  }
++  const characterID = toPositiveInt(session && session.characterID, 0);
++  if (!characterID) {
++    return { success: false, message: "Select a character before opening X Command." };
++  }
++  const authStore = options.authStore || getDefaultAuthStore();
++  const command = String(argumentText || "").trim().toLowerCase() || "open";
++  if (["help", "?"].includes(command)) {
++    return { success: true, message: "X Command: /x opens a fresh one-click character link; /x status shows its expiry; /x reset revokes it." };
++  }
++  if (command === "status") {
++    const status = authStore.getCharacterStatus(characterID, options.nowMs);
++    return {
++      success: true,
++      message: status.linked
++        ? `X Command is linked to ${status.characterName}. The current link expires ${new Date(status.expiresAtMs).toISOString()}. Use /x to replace it or /x reset to revoke it.`
++        : "This character does not have an active X Command link. Use /x to create one.",
++    };
++  }
++  if (command === "reset") {
++    const revoked = authStore.revokeCharacter(characterID);
++    return revoked && revoked.success === true
++      ? { success: true, message: "X Command link revoked. Use /x whenever you want a new one." }
++      : { success: false, message: "EveJS could not revoke the X Command link." };
++  }
++  if (command !== "open") {
++    return { success: false, message: "Usage: /x [open|status|reset]" };
++  }
++
++  const interfaceUrl = parseConfiguredUrl(config.xCommandPublicUrl, "xCommandPublicUrl");
++  if (!interfaceUrl.success) {
++    return { success: false, message: interfaceUrl.message };
++  }
++  const apiUrl = parseConfiguredUrl(config.xCommandApiPublicUrl, "xCommandApiPublicUrl");
++  if (!apiUrl.success) {
++    return { success: false, message: apiUrl.message };
++  }
++  const issued = authStore.issueForCharacter({
++    characterID,
++    characterName: String(session.characterName || session.charname || `Character ${characterID}`),
++  }, options.nowMs);
++  if (!issued || issued.success !== true) {
++    return { success: false, message: "EveJS could not create the X Command character link." };
++  }
++  interfaceUrl.url.searchParams.set("xc_api", apiUrl.url.toString());
++  interfaceUrl.url.searchParams.set("xc_token", issued.data.token);
++  return {
++    success: true,
++    message:
++      `Open X Command for ${issued.data.characterName}: ${interfaceUrl.url.toString()} ` +
++      "This one-click link replaces any earlier link for this character.",
++  };
++}
++
++module.exports = {
++  executeXCommandChatCommand,
++  parseConfiguredUrl,
++};
+diff --git a/server/src/services/xCommand/xCommandIndustrialAdapter.js b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+new file mode 100644
+index 0000000..7f63dbb
+--- /dev/null
++++ b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+@@ -0,0 +1,157 @@
++"use strict";
++
++const path = require("path");
++const config = require(path.join(__dirname, "../../config"));
++const sessionRegistry = require(path.join(__dirname, "../chat/sessionRegistry"));
++const {
++  getDefaultContractService,
++} = require(path.join(__dirname, "../industrialHirelings/industrialHirelingContracts"));
++const {
++  executeIndustrialHirelingCommand,
++} = require(path.join(__dirname, "../industrialHirelings/industrialHirelingCommand"));
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function getSessionLocation(session) {
++  const space = session && session._space || {};
++  const dockedLocationID = toPositiveInt(
++    session && (session.stationid || session.stationID || session.structureid || session.structureID),
++    0,
++  );
++  return {
++    online: Boolean(session),
++    docked: dockedLocationID > 0,
++    dockedLocationID,
++    solarSystemID: toPositiveInt(space.systemID || session && (session.solarsystemid2 || session.solarsystemid), 0),
++    shipID: toPositiveInt(space.shipID || session && session.shipid, 0),
++  };
++}
++
++function getCharacterSession(characterID) {
++  return sessionRegistry.findSessionByCharacterID(toPositiveInt(characterID, 0));
++}
++
++function sanitizeContract(contract) {
++  return {
++    contractID: String(contract.contractID || ""),
++    serial: toPositiveInt(contract.serial, 0),
++    role: String(contract.role || ""),
++    state: String(contract.state || ""),
++    order: String(contract.order || ""),
++    pilotName: String(contract.pilotName || contract.identityName || "Contract crew"),
++    shipName: String(contract.shipName || ""),
++    shipTypeID: toPositiveInt(contract.shipTypeID, 0),
++    homeStationID: toPositiveInt(contract.homeStationID, 0),
++    destinationStationID: toPositiveInt(contract.destinationStationID, 0),
++    assignedSystemID: toPositiveInt(contract.assignedSystemID, 0),
++    assignedTargetID: toPositiveInt(contract.assignedTargetID, 0),
++    runtimeFleetID: toPositiveInt(contract.runtimeFleetID, 0),
++    runtimeShipItemID: toPositiveInt(contract.runtimeShipItemID, 0),
++    cargoStatus: String(contract.cargoStatus || "empty"),
++    cargoVolumeM3: Math.max(0, Number(contract.cargoVolumeM3) || 0),
++    cargoCapacityM3: Math.max(0, Number(contract.cargoCapacityM3) || 0),
++    expiresAtMs: Math.max(0, Number(contract.expiresAtMs) || 0),
++    updatedAtMs: Math.max(0, Number(contract.updatedAtMs) || 0),
++  };
++}
++
++function listForCharacter(characterID) {
++  if (
++    config.xCommandIndustrialEnabled === false ||
++    config.livingUniverseEnabled !== true ||
++    config.industrialHirelingsEnabled !== true
++  ) {
++    return {
++      success: true,
++      data: {
++        enabled: false,
++        contracts: [],
++        location: getSessionLocation(getCharacterSession(characterID)),
++      },
++    };
++  }
++  const service = getDefaultContractService();
++  const listed = service.listForCharacter(toPositiveInt(characterID, 0));
++  if (!listed || listed.success !== true) {
++    return listed || { success: false, errorMsg: "X_COMMAND_INDUSTRIAL_LIST_FAILED" };
++  }
++  return {
++    success: true,
++    data: {
++      enabled: listed.data.enabled === true,
++      contracts: (listed.data.contracts || []).map(sanitizeContract),
++      location: getSessionLocation(getCharacterSession(characterID)),
++    },
++  };
++}
++
++const SIMPLE_ACTIONS = Object.freeze({
++  pause: "pause",
++  resume: "resume",
++  dismiss: "dismiss",
++});
++const ORDERS = new Set(["mine", "haul", "standby", "home", "withdraw"]);
++
++function runCommand(characterID, commandText) {
++  const session = getCharacterSession(characterID);
++  if (!session) {
++    return { success: false, errorMsg: "X_COMMAND_CHARACTER_OFFLINE", message: "Log this character into EveJS before issuing an order." };
++  }
++  const result = executeIndustrialHirelingCommand(session, commandText);
++  if (!result || result.success !== true) {
++    return {
++      success: false,
++      errorMsg: "X_COMMAND_INDUSTRIAL_ORDER_REJECTED",
++      message: String(result && result.message || "The order was rejected by EveJS."),
++    };
++  }
++  return {
++    success: true,
++    message: String(result.message || "Order accepted."),
++    data: listForCharacter(characterID).data,
++  };
++}
++
++function performAction(characterID, action, input = {}) {
++  const normalizedAction = String(action || "").trim().toLowerCase();
++  if (normalizedAction === "hire") {
++    const role = String(input.role || "").trim().toLowerCase();
++    if (!["miner", "hauler"].includes(role)) {
++      return { success: false, errorMsg: "X_COMMAND_ROLE_INVALID", message: "Choose miner or hauler." };
++    }
++    return runCommand(characterID, `hire ${role}`);
++  }
++  const selector = String(input.selector || input.contractID || "").trim();
++  if (!selector || !/^[A-Za-z0-9_-]{1,96}$/.test(selector)) {
++    return { success: false, errorMsg: "X_COMMAND_CONTRACT_REQUIRED", message: "Choose a valid hireling contract." };
++  }
++  if (normalizedAction === "order") {
++    const order = String(input.order || "").trim().toLowerCase();
++    if (!ORDERS.has(order)) {
++      return { success: false, errorMsg: "X_COMMAND_ORDER_INVALID", message: "Choose mine, haul, standby, home, or withdraw." };
++    }
++    return runCommand(characterID, `order ${selector} ${order}`);
++  }
++  if (normalizedAction === "destination") {
++    const destination = String(input.destination || "").trim().toLowerCase();
++    if (!/^(home|current|[1-9][0-9]{0,17})$/.test(destination)) {
++      return { success: false, errorMsg: "X_COMMAND_DESTINATION_INVALID", message: "Choose home, current, or a station ID." };
++    }
++    return runCommand(characterID, `destination ${selector} ${destination}`);
++  }
++  if (SIMPLE_ACTIONS[normalizedAction]) {
++    return runCommand(characterID, `${SIMPLE_ACTIONS[normalizedAction]} ${selector}`);
++  }
++  return { success: false, errorMsg: "X_COMMAND_ACTION_INVALID", message: "That industrial action is not available." };
++}
++
++module.exports = {
++  getCharacterSession,
++  getSessionLocation,
++  listForCharacter,
++  performAction,
++  sanitizeContract,
++};
+diff --git a/server/src/services/xCommand/xCommandRegistry.js b/server/src/services/xCommand/xCommandRegistry.js
+new file mode 100644
+index 0000000..49fa48f
+--- /dev/null
++++ b/server/src/services/xCommand/xCommandRegistry.js
+@@ -0,0 +1,60 @@
++"use strict";
++
++const path = require("path");
++const config = require(path.join(__dirname, "../../config"));
++
++const MODULES = Object.freeze([
++  { id: "overview", label: "Operations", capability: "summary" },
++  { id: "contracts", label: "Contracts", capability: "planned" },
++  { id: "universe", label: "Universe Intel", capability: "planned" },
++  { id: "industrial", label: "Industrial Crews", capability: "control" },
++  { id: "mercenaries", label: "Mercenary Outfits", capability: "planned" },
++  { id: "production", label: "Production", capability: "planned" },
++  { id: "logistics", label: "Logistics", capability: "partial" },
++  { id: "salvage", label: "Salvage & Recovery", capability: "planned" },
++  { id: "settings", label: "Configuration", capability: "read_only" },
++]);
++
++function buildModuleManifest(sourceConfig = config) {
++  const bridgeEnabled = sourceConfig.xCommandEnabled === true;
++  const industrialEnabled = bridgeEnabled &&
++    sourceConfig.xCommandIndustrialEnabled !== false &&
++    sourceConfig.livingUniverseEnabled === true &&
++    sourceConfig.industrialHirelingsEnabled === true;
++  return MODULES.map((module) => {
++    if (module.id === "industrial") {
++      return {
++        ...module,
++        enabled: industrialEnabled,
++        state: industrialEnabled ? "connected" : "disabled",
++        reason: industrialEnabled
++          ? null
++          : "Requires X Command, Living Universe, and Industrial Hirelings master switches.",
++      };
++    }
++    if (module.id === "logistics") {
++      return {
++        ...module,
++        enabled: industrialEnabled,
++        state: industrialEnabled ? "partial" : "disabled",
++        reason: industrialEnabled
++          ? "Industrial hauler orders are connected; general logistics contracts are not yet implemented."
++          : "Industrial hauling is disabled.",
++      };
++    }
++    if (["overview", "settings"].includes(module.id)) {
++      return { ...module, enabled: bridgeEnabled, state: bridgeEnabled ? "connected" : "disabled", reason: null };
++    }
++    return {
++      ...module,
++      enabled: false,
++      state: "planned",
++      reason: "The interface is reserved; no authoritative EveJS adapter is installed yet.",
++    };
++  });
++}
++
++module.exports = {
++  MODULES,
++  buildModuleManifest,
++};

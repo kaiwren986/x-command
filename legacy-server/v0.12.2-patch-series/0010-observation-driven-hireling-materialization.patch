@@ -1,0 +1,94 @@
+diff --git a/server/src/space/runtime.js b/server/src/space/runtime.js
+index 83f59ac..f6c1279 100644
+--- a/server/src/space/runtime.js
++++ b/server/src/space/runtime.js
+@@ -27,6 +27,57 @@ const AIR_CIVILIAN_ASTERO_TYPE_ID = 58745;
+ const config = require(path.join(__dirname, "../config"));
+ const log = require(path.join(__dirname, "../utils/logger"));
+ 
++function handleIndustrialHirelingSceneObserved(scene, session) {
++  if (
++    config.livingUniverseEnabled !== true ||
++    config.industrialHirelingsEnabled !== true ||
++    config.industrialHirelingsRemoteSitesEnabled !== true
++  ) return;
++  try {
++    const lifecycle = lazyRequire(
++      "../services/industrialHirelings/industrialHirelingSceneLifecycle",
++    );
++    if (!lifecycle || typeof lifecycle.handleSceneObserved !== "function") return;
++    const result = lifecycle.handleSceneObserved(scene, session, { nowMs: Date.now() });
++    if (result && result.success === false) {
++      log.warn(
++        `[SpaceRuntime] Industrial hireling scene-observed hook failed for ` +
++        `system=${Number(scene && scene.systemID) || 0}: ${result.errorMsg || "UNKNOWN_ERROR"}`,
++      );
++    }
++  } catch (error) {
++    log.warn(
++      `[SpaceRuntime] Industrial hireling scene-observed hook failed for ` +
++      `system=${Number(scene && scene.systemID) || 0}: ${error.message}`,
++    );
++  }
++}
++
++function handleIndustrialHirelingSceneUnobserved(scene) {
++  if (
++    config.livingUniverseEnabled !== true ||
++    config.industrialHirelingsEnabled !== true ||
++    config.industrialHirelingsRemoteSitesEnabled !== true
++  ) return;
++  try {
++    const lifecycle = lazyRequire(
++      "../services/industrialHirelings/industrialHirelingSceneLifecycle",
++    );
++    if (!lifecycle || typeof lifecycle.handleSceneUnobserved !== "function") return;
++    const result = lifecycle.handleSceneUnobserved(scene, { nowMs: Date.now() });
++    if (result && result.success === false) {
++      log.warn(
++        `[SpaceRuntime] Industrial hireling scene-unobserved hook failed for ` +
++        `system=${Number(scene && scene.systemID) || 0}: ${result.errorMsg || "UNKNOWN_ERROR"}`,
++      );
++    }
++  } catch (error) {
++    log.warn(
++      `[SpaceRuntime] Industrial hireling scene-unobserved hook failed for ` +
++      `system=${Number(scene && scene.systemID) || 0}: ${error.message}`,
++    );
++  }
++}
+ const {
+   updateShipItem,
+   updateInventoryItem,
+@@ -37253,6 +37304,7 @@ class SpaceRuntime {
+         `took ${attachElapsedMs}ms`,
+       );
+     }
++    handleIndustrialHirelingSceneObserved(scene, session);
+     if (shouldReconcileUniverseSites) {
+       const universeSiteAnchor = attached || {
+         position:
+@@ -37321,6 +37373,7 @@ class SpaceRuntime {
+       forceSimClockRebase: options.forceSimClockRebase === true,
+       previousSimTimeMs,
+     });
++    handleIndustrialHirelingSceneObserved(scene, session);
+     if (shouldReconcileUniverseSites) {
+       const universeSiteOptions = {
+         reason:
+@@ -37385,6 +37438,7 @@ class SpaceRuntime {
+     if (scene) {
+       scene.detachSession(session, options);
+       if (scene.sessions instanceof Map && scene.sessions.size === 0) {
++        handleIndustrialHirelingSceneUnobserved(scene);
+         dematerializeAmbientStartupControllersForScene(scene, {
+           broadcast: false,
+         });
+@@ -37414,6 +37468,7 @@ class SpaceRuntime {
+ 
+     const entity = scene.disembarkSession(session, options);
+     if (scene.sessions instanceof Map && scene.sessions.size === 0) {
++      handleIndustrialHirelingSceneUnobserved(scene);
+       dematerializeAmbientStartupControllersForScene(scene, {
+         broadcast: false,
+       });

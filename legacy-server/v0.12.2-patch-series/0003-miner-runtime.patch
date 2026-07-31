@@ -1,0 +1,658 @@
+diff --git a/server/scripts/verifyIndustrialHirelingContracts.js b/server/scripts/verifyIndustrialHirelingContracts.js
+index a7e064d..e68c0da 100644
+--- a/server/scripts/verifyIndustrialHirelingContracts.js
++++ b/server/scripts/verifyIndustrialHirelingContracts.js
+@@ -24,6 +24,12 @@ const {
+   __dirname,
+   "../src/services/industrialHirelings/industrialHirelingCommand",
+ ));
++const {
++  createIndustrialHirelingRuntime,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingRuntime",
++));
+ 
+ function clone(value) {
+   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+@@ -242,6 +248,17 @@ function verifyPlayerCommandSurface() {
+     stateStore: createStateStore({ repo }),
+   });
+   const nowMs = 1_910_000_000_000;
++  const runtimeCalls = [];
++  const hirelingRuntime = {
++    applyOrder(_session, contract) {
++      runtimeCalls.push(["apply", contract.contractID, contract.order]);
++      return { success: true, data: { contract } };
++    },
++    standDown(_session, contract) {
++      runtimeCalls.push(["standDown", contract.contractID]);
++      return { success: true, data: { contract } };
++    },
++  };
+   const dockedSession = {
+     characterID: 777,
+     stationid: 60003760,
+@@ -249,7 +266,7 @@ function verifyPlayerCommandSurface() {
+   const hired = executeIndustrialHirelingCommand(
+     dockedSession,
+     "hire miner",
+-    { contractService: service, nowMs },
++    { contractService: service, hirelingRuntime, nowMs },
+   );
+   assert.equal(hired.success, true);
+   assert.match(hired.message, /#1 miner contract created/);
+@@ -257,7 +274,7 @@ function verifyPlayerCommandSurface() {
+   const status = executeIndustrialHirelingCommand(
+     dockedSession,
+     "status",
+-    { contractService: service, nowMs },
++    { contractService: service, hirelingRuntime, nowMs },
+   );
+   assert.equal(status.success, true);
+   assert.match(status.message, /#1 miner active/);
+@@ -272,7 +289,7 @@ function verifyPlayerCommandSurface() {
+   const ordered = executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "order 1 mine",
+-    { contractService: service, nowMs: nowMs + 1 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 1 },
+   );
+   assert.equal(ordered.success, true);
+   assert.match(ordered.message, /accepted order: support mining/);
+@@ -280,7 +297,7 @@ function verifyPlayerCommandSurface() {
+   const invalidDestination = executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "destination 1 current",
+-    { contractService: service, nowMs: nowMs + 2 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 2 },
+   );
+   assert.equal(invalidDestination.success, false);
+   assert.match(invalidDestination.message, /requires you to be docked/);
+@@ -288,7 +305,7 @@ function verifyPlayerCommandSurface() {
+   const destination = executeIndustrialHirelingCommand(
+     dockedSession,
+     "destination 1 current",
+-    { contractService: service, nowMs: nowMs + 3 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 3 },
+   );
+   assert.equal(destination.success, true);
+   assert.match(destination.message, /60003760/);
+@@ -296,22 +313,115 @@ function verifyPlayerCommandSurface() {
+   assert.equal(executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "pause 1",
+-    { contractService: service, nowMs: nowMs + 4 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 4 },
+   ).success, true);
+   assert.equal(executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "resume 1",
+-    { contractService: service, nowMs: nowMs + 5 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 5 },
+   ).success, true);
+   assert.equal(executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "dismiss 1",
+-    { contractService: service, nowMs: nowMs + 6 },
++    { contractService: service, hirelingRuntime, nowMs: nowMs + 6 },
+   ).success, true);
+   assert.equal(service.listForCharacter(777).data.contracts.length, 0);
++  assert.deepEqual(runtimeCalls, [
++    ["apply", "industrial-hireling-00000001", ORDER.SUPPORT_MINING],
++    ["standDown", "industrial-hireling-00000001"],
++    ["standDown", "industrial-hireling-00000001"],
++  ]);
++}
++
++function verifyMinerRuntimeAdapter() {
++  const repo = createFakeRepository();
++  const config = makeConfig();
++  const stateStore = createStateStore({ repo });
++  const service = createContractService({ config, stateStore });
++  const nowMs = 1_920_000_000_000;
++  const hired = service.hire({
++    ownerCharacterID: 888,
++    ownerCorporationID: 98_000_001,
++    role: ROLE.MINER,
++    homeStationID: 60003760,
++  }, nowMs);
++  const ordered = service.issueOrder({
++    ownerCharacterID: 888,
++    contractID: hired.data.contractID,
++    order: ORDER.SUPPORT_MINING,
++    assignedSystemID: 30000142,
++    assignedTargetID: 1_400_000_888,
++  }, nowMs + 1);
++  const playerEntity = { itemID: 1_400_000_888, position: { x: 1, y: 2, z: 3 } };
++  const hirelingEntity = {
++    itemID: 5001,
++    pilotCharacterID: 2_120_004_001,
++    position: { x: 4, y: 5, z: 6 },
++  };
++  const scene = {
++    systemID: 30000142,
++    getEntityByID(id) {
++      if (Number(id) === playerEntity.itemID) return playerEntity;
++      if (Number(id) === hirelingEntity.itemID) return hirelingEntity;
++      return null;
++    },
++  };
++  const miningCalls = [];
++  const miningOperations = {
++    getManagedMiningFleet() { return null; },
++    destroyManagedMiningFleetsByOwner(owner) {
++      miningCalls.push(["destroy", owner]);
++      return { success: true, data: { destroyedCount: 1 } };
++    },
++    spawnManagedMiningFleet(spawnScene, options) {
++      miningCalls.push(["spawn", spawnScene.systemID, options]);
++      return {
++        success: true,
++        data: {
++          fleetRecord: { fleetID: 12 },
++          entityIDs: [hirelingEntity.itemID],
++        },
++      };
++    },
++    settleManagedMiningFleetCargo(settleScene, fleetID, owner) {
++      miningCalls.push(["settle", settleScene.systemID, fleetID, owner]);
++      return { success: true, data: { transferredVolumeM3: 125 } };
++    },
++  };
++  const runtime = createIndustrialHirelingRuntime({
++    config,
++    contractService: service,
++    miningOperations,
++    spaceRuntime: { ensureScene: () => scene },
++  });
++  const session = {
++    characterID: 888,
++    corporationID: 98_000_001,
++    _space: { systemID: 30000142, shipID: playerEntity.itemID },
++  };
++  const materialized = runtime.applyOrder(session, ordered.data, { nowMs: nowMs + 2 });
++  assert.equal(materialized.success, true);
++  assert.equal(materialized.data.contract.runtimeFleetID, 12);
++  assert.deepEqual(materialized.data.contract.runtimeEntityIDs, [5001]);
++  assert.equal(materialized.data.contract.pilotIdentityID, 2_120_004_001);
++  const spawnCall = miningCalls.find((entry) => entry[0] === "spawn");
++  assert.ok(spawnCall);
++  assert.equal(spawnCall[2].minerAmount, 1);
++  assert.equal(spawnCall[2].haulerAmount, 0);
++  assert.equal(spawnCall[2].onGridSupport, true);
++  assert.equal(spawnCall[2].cargoOwnerID, 888);
++  assert.equal(spawnCall[2].cargoCorporationID, 98_000_001);
++
++  const stoodDown = runtime.standDown(session, materialized.data.contract, { nowMs: nowMs + 3 });
++  assert.equal(stoodDown.success, true);
++  assert.equal(stoodDown.data.settledVolumeM3, 125);
++  assert.equal(stoodDown.data.contract.runtimeFleetID, 0);
++  assert.deepEqual(stoodDown.data.contract.runtimeEntityIDs, []);
++  assert.ok(miningCalls.some((entry) => entry[0] === "settle"));
+ }
+ 
+ verifyDisabledModeDoesNoWork();
+ verifyPersistenceLifecycleAndRoleGates();
+ verifyPlayerCommandSurface();
++verifyMinerRuntimeAdapter();
+ console.log("Industrial hireling contract verification passed.");
+diff --git a/server/src/services/industrialHirelings/industrialHirelingCommand.js b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+index e0a9d47..1ac3f77 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingCommand.js
++++ b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+@@ -10,6 +10,9 @@ const {
+   ROLE,
+   getDefaultContractService,
+ } = require("./industrialHirelingContracts");
++const {
++  getDefaultIndustrialHirelingRuntime,
++} = require("./industrialHirelingRuntime");
+ 
+ const HELP_TEXT = [
+   "Industrial hirelings:",
+@@ -87,6 +90,10 @@ function formatError(result) {
+       "That order is not supported by this hireling's role.",
+     INDUSTRIAL_HIRELING_DESTINATION_REQUIRED:
+       "A valid station destination is required.",
++    INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND:
++      "Undock at the mining site before ordering this hireling to work.",
++    INDUSTRIAL_HIRELING_HAULER_RUNTIME_PENDING:
++      "Hauler operations are not enabled in this development patch yet.",
+   };
+   return messages[code] || `Industrial hireling request failed: ${code}.`;
+ }
+@@ -121,6 +128,7 @@ function resolveSessionShipID(session) {
+ 
+ function executeIndustrialHirelingCommand(session, argumentText = "", options = {}) {
+   const service = options.contractService || getDefaultContractService();
++  const hirelingRuntime = options.hirelingRuntime || getDefaultIndustrialHirelingRuntime();
+   const ownerCharacterID = toPositiveInt(session && session.characterID, 0);
+   if (!ownerCharacterID) {
+     return { success: false, message: "Select a character before using /hireling." };
+@@ -163,6 +171,7 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+     }
+     const result = service.hire({
+       ownerCharacterID,
++      ownerCorporationID: toPositiveInt(session && session.corporationID, 0),
+       role,
+       homeStationID: getDockedLocationID(session),
+     }, options.nowMs);
+@@ -208,6 +217,22 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+         assignedSystemID: resolveSessionSystemID(session),
+         assignedTargetID: resolveSessionShipID(session),
+       }, options.nowMs);
++      if (result && result.success === true) {
++        const runtimeResult = hirelingRuntime.applyOrder(session, result.data, {
++          nowMs: options.nowMs,
++        });
++        if (!runtimeResult || runtimeResult.success !== true) {
++          service.issueOrder({
++            ownerCharacterID,
++            contractID,
++            order: ORDER.STANDBY,
++          }, options.nowMs);
++          return { success: false, message: formatError(runtimeResult) };
++        }
++        if (runtimeResult.data && runtimeResult.data.contract) {
++          result.data = runtimeResult.data.contract;
++        }
++      }
+       return result && result.success === true
+         ? {
+             success: true,
+@@ -242,6 +267,16 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+         : { success: false, message: formatError(result) };
+     }
+ 
++    if (subcommand === "pause" || subcommand === "dismiss") {
++      const standDownResult = hirelingRuntime.standDown(
++        session,
++        resolved.contract,
++        { nowMs: options.nowMs },
++      );
++      if (!standDownResult || standDownResult.success !== true) {
++        return { success: false, message: formatError(standDownResult) };
++      }
++    }
+     const method = subcommand === "pause"
+       ? service.pause
+       : subcommand === "resume"
+diff --git a/server/src/services/industrialHirelings/industrialHirelingContracts.js b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+index fc14b2b..bd26cf2 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingContracts.js
++++ b/server/src/services/industrialHirelings/industrialHirelingContracts.js
+@@ -149,6 +149,7 @@ function createContractService(options = {}) {
+       contractID: allocated.data.contractID,
+       serial: allocated.data.serial,
+       ownerCharacterID,
++      ownerCorporationID: toPositiveInt(input.ownerCorporationID, 0),
+       role,
+       state: CONTRACT_STATE.ACTIVE,
+       order: ORDER.STANDBY,
+@@ -348,6 +349,34 @@ function createContractService(options = {}) {
+       : saved;
+   }
+ 
++  function setRuntimeBinding(input = {}, nowMs = Date.now()) {
++    const ownerCharacterID = toPositiveInt(input.ownerCharacterID, 0);
++    const contractID = String(input.contractID || "").trim();
++    if (!ownerCharacterID || !contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const store = getStateStore();
++    const current = store.getContract(contractID);
++    if (!current || toPositiveInt(current.ownerCharacterID, 0) !== ownerCharacterID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const next = {
++      ...current,
++      runtimeFleetID: toPositiveInt(input.runtimeFleetID, 0),
++      runtimeEntityIDs: (Array.isArray(input.runtimeEntityIDs) ? input.runtimeEntityIDs : [])
++        .map((value) => toPositiveInt(value, 0))
++        .filter(Boolean),
++      pilotIdentityID: toPositiveInt(input.pilotIdentityID, toPositiveInt(current.pilotIdentityID, 0)),
++      shipIdentityID: toPositiveInt(input.shipIdentityID, toPositiveInt(current.shipIdentityID, 0)),
++      updatedAtMs: Math.max(0, Math.trunc(Number(nowMs) || Date.now())),
++      revision: toPositiveInt(current.revision, 1) + 1,
++    };
++    const saved = store.saveContract(next);
++    return saved && saved.success === true
++      ? { success: true, data: cloneValue(next) }
++      : saved;
++  }
++
+   function reconcileExpired(nowMs = Date.now()) {
+     if (
+       config.livingUniverseEnabled !== true ||
+@@ -388,6 +417,7 @@ function createContractService(options = {}) {
+     reconcileExpired,
+     resume,
+     setDestination,
++    setRuntimeBinding,
+   });
+ }
+ 
+diff --git a/server/src/services/industrialHirelings/industrialHirelingRuntime.js b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+new file mode 100644
+index 0000000..7edbebb
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingRuntime.js
+@@ -0,0 +1,206 @@
++"use strict";
++
++const path = require("path");
++const {
++  ORDER,
++  ROLE,
++  getDefaultContractService,
++} = require("./industrialHirelingContracts");
++
++const OPERATOR_KIND = "industrial_hireling";
++
++function getDefaultConfig() {
++  return require(path.join(__dirname, "../../config"));
++}
++
++function getDefaultMiningOperations() {
++  return require(path.join(__dirname, "../mining/miningNpcOperations"));
++}
++
++function getDefaultSpaceRuntime() {
++  return require(path.join(__dirname, "../../space/runtime"));
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function createIndustrialHirelingRuntime(options = {}) {
++  const config = options.config || getDefaultConfig();
++  const contractService = options.contractService || getDefaultContractService();
++  const miningOperations = options.miningOperations || getDefaultMiningOperations();
++  const spaceRuntime = options.spaceRuntime || getDefaultSpaceRuntime();
++
++  function resolveScene(session, contract) {
++    const systemID = toPositiveInt(
++      session && session._space && session._space.systemID,
++      toPositiveInt(contract && contract.assignedSystemID, 0),
++    );
++    return systemID > 0 && spaceRuntime && typeof spaceRuntime.ensureScene === "function"
++      ? spaceRuntime.ensureScene(systemID)
++      : null;
++  }
++
++  function getOwnerOptions(contract) {
++    return {
++      operatorKind: OPERATOR_KIND,
++      operatorID: String(contract && contract.contractID || ""),
++    };
++  }
++
++  function clearBinding(contract, nowMs = Date.now()) {
++    return contractService.setRuntimeBinding({
++      ownerCharacterID: contract.ownerCharacterID,
++      contractID: contract.contractID,
++      runtimeFleetID: 0,
++      runtimeEntityIDs: [],
++    }, nowMs);
++  }
++
++  function standDown(session, contract, runtimeOptions = {}) {
++    if (!contract || !contract.contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    const scene = resolveScene(session, contract);
++    const ownerOptions = getOwnerOptions(contract);
++    const fleetID = toPositiveInt(contract.runtimeFleetID, 0);
++    let settledVolumeM3 = 0;
++    if (fleetID > 0 && typeof miningOperations.settleManagedMiningFleetCargo === "function") {
++      const settleResult = miningOperations.settleManagedMiningFleetCargo(
++        scene,
++        fleetID,
++        { ...ownerOptions, nowMs: runtimeOptions.nowMs },
++      );
++      settledVolumeM3 = Number(
++        settleResult && settleResult.data && settleResult.data.transferredVolumeM3,
++      ) || 0;
++    }
++    const destroyed = typeof miningOperations.destroyManagedMiningFleetsByOwner === "function"
++      ? miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions)
++      : { success: true, data: { destroyedCount: 0 } };
++    if (!destroyed || destroyed.success !== true) {
++      return destroyed || { success: false, errorMsg: "INDUSTRIAL_HIRELING_STAND_DOWN_FAILED" };
++    }
++    const cleared = clearBinding(contract, runtimeOptions.nowMs);
++    return cleared && cleared.success === true
++      ? {
++          success: true,
++          data: {
++            contract: cleared.data,
++            destroyedCount: toPositiveInt(destroyed.data && destroyed.data.destroyedCount, 0),
++            settledVolumeM3,
++          },
++        }
++      : cleared;
++  }
++
++  function materializeMiner(session, contract, runtimeOptions = {}) {
++    if (
++      config.livingUniverseEnabled !== true ||
++      config.industrialHirelingsEnabled !== true ||
++      config.industrialHirelingsMiningEnabled !== true
++    ) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELINGS_DISABLED" };
++    }
++    const scene = resolveScene(session, contract);
++    const playerShipID = toPositiveInt(session && session._space && session._space.shipID, 0);
++    const centerTarget = scene && typeof scene.getEntityByID === "function"
++      ? scene.getEntityByID(playerShipID)
++      : null;
++    if (!scene || !centerTarget) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_EMPLOYER_SHIP_NOT_FOUND" };
++    }
++    const ownerOptions = getOwnerOptions(contract);
++    const existingFleet = toPositiveInt(contract.runtimeFleetID, 0) > 0 &&
++      typeof miningOperations.getManagedMiningFleet === "function"
++      ? miningOperations.getManagedMiningFleet(contract.runtimeFleetID, ownerOptions)
++      : null;
++    if (existingFleet) {
++      return { success: true, data: { contract, reused: true, fleetRecord: existingFleet } };
++    }
++    if (typeof miningOperations.destroyManagedMiningFleetsByOwner === "function") {
++      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++    }
++    const spawned = miningOperations.spawnManagedMiningFleet(scene, {
++      ...ownerOptions,
++      source: "industrial_hireling",
++      createdByCharacterID: contract.ownerCharacterID,
++      targetShipID: playerShipID,
++      centerTarget,
++      minerAmount: 1,
++      haulerAmount: 0,
++      onGridSupport: true,
++      physicalShipLimit: 1,
++      cargoOwnerID: contract.ownerCharacterID,
++      cargoCorporationID: toPositiveInt(contract.ownerCorporationID, 0),
++      jetcanNamePrefix: `Hireling ${toPositiveInt(contract.serial, 0) || "Miner"}`,
++    });
++    if (!spawned || spawned.success !== true || !spawned.data || !spawned.data.fleetRecord) {
++      return spawned || { success: false, errorMsg: "INDUSTRIAL_HIRELING_MINER_SPAWN_FAILED" };
++    }
++    const fleetRecord = spawned.data.fleetRecord;
++    const entityIDs = Array.isArray(spawned.data.entityIDs) ? spawned.data.entityIDs : [];
++    const firstEntity = entityIDs.length > 0 && typeof scene.getEntityByID === "function"
++      ? scene.getEntityByID(entityIDs[0])
++      : null;
++    const bound = contractService.setRuntimeBinding({
++      ownerCharacterID: contract.ownerCharacterID,
++      contractID: contract.contractID,
++      runtimeFleetID: fleetRecord.fleetID,
++      runtimeEntityIDs: entityIDs,
++      pilotIdentityID: toPositiveInt(
++        firstEntity && (firstEntity.pilotCharacterID || firstEntity.characterID),
++        toPositiveInt(contract.pilotIdentityID, 0),
++      ),
++      shipIdentityID: toPositiveInt(firstEntity && firstEntity.itemID, 0),
++    }, runtimeOptions.nowMs);
++    if (!bound || bound.success !== true) {
++      miningOperations.destroyManagedMiningFleetsByOwner(ownerOptions);
++      return bound || { success: false, errorMsg: "INDUSTRIAL_HIRELING_BIND_FAILED" };
++    }
++    return {
++      success: true,
++      data: {
++        contract: bound.data,
++        reused: false,
++        fleetRecord,
++        entityIDs,
++      },
++    };
++  }
++
++  function applyOrder(session, contract, runtimeOptions = {}) {
++    if (!contract || !contract.contractID) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_CONTRACT_NOT_FOUND" };
++    }
++    if (contract.role === ROLE.MINER && contract.order === ORDER.SUPPORT_MINING) {
++      return materializeMiner(session, contract, runtimeOptions);
++    }
++    if (contract.role === ROLE.HAULER && contract.order === ORDER.HAUL_OPERATION) {
++      return { success: false, errorMsg: "INDUSTRIAL_HIRELING_HAULER_RUNTIME_PENDING" };
++    }
++    return standDown(session, contract, runtimeOptions);
++  }
++
++  return Object.freeze({
++    OPERATOR_KIND,
++    applyOrder,
++    materializeMiner,
++    standDown,
++  });
++}
++
++let defaultRuntime = null;
++function getDefaultIndustrialHirelingRuntime() {
++  if (!defaultRuntime) {
++    defaultRuntime = createIndustrialHirelingRuntime();
++  }
++  return defaultRuntime;
++}
++
++module.exports = {
++  OPERATOR_KIND,
++  createIndustrialHirelingRuntime,
++  getDefaultIndustrialHirelingRuntime,
++};
+diff --git a/server/src/services/mining/miningNpcOperations.js b/server/src/services/mining/miningNpcOperations.js
+index 095a0e3..50a89a8 100644
+--- a/server/src/services/mining/miningNpcOperations.js
++++ b/server/src/services/mining/miningNpcOperations.js
+@@ -1722,8 +1722,8 @@ function createMiningJetcan(scene, fleetRecord, minerEntity, now) {
+     return null;
+   }
+-  const ownerID = toInt(
++  const ownerID = normalizePositiveInteger(
+-    minerEntity.ownerID ?? minerEntity.corporationID ?? minerEntity.pilotCharacterID,
+-    0,
++    fleetRecord && fleetRecord.cargoOwnerID,
++    normalizePositiveInteger(minerEntity.ownerID ?? minerEntity.corporationID ?? minerEntity.pilotCharacterID, 0),
+   );
+   if (ownerID <= 0) {
+     return null;
+@@ -1741,8 +1741,13 @@ function createMiningJetcan(scene, fleetRecord, minerEntity, now) {
+     z: toFiniteNumber(minerEntity.position && minerEntity.position.z, 0) +
+       (direction.z * jettisonDistanceMeters),
+   };
+-  const corporationID = toInt(minerEntity.corporationID, 0);
+-  const itemName = `${String(minerEntity.itemName || "Mining Fleet")} Jetcan`;
++  const corporationID = normalizePositiveInteger(
++    fleetRecord && fleetRecord.cargoCorporationID,
++    normalizePositiveInteger(minerEntity.corporationID, 0),
++  );
++  const itemName = `${String(
++    fleetRecord && fleetRecord.jetcanNamePrefix || minerEntity.itemName || "Mining Fleet",
++  )} Jetcan`;
+   const createResult = createSpaceItemForOwner(
+     ownerID,
+     scene.systemID,
+@@ -1867,7 +1872,10 @@ function routeMinerCargoToJetcans(scene, fleetRecord, minerEntity, now) {
+         continue;
+       }
+       const grantResult = grantItemToOwnerLocation(
+-        toInt(minerEntity.ownerID, 0),
++        normalizePositiveInteger(
++          fleetRecord && fleetRecord.cargoOwnerID,
++          normalizePositiveInteger(minerEntity.ownerID, 0),
++        ),
+         jetcanRecord.containerID,
+         0,
+         typeRecord,
+@@ -2100,6 +2108,9 @@ function createMiningFleetRecord(options = {}) {
+     operatorKind: String(options.operatorKind || "").trim() || null,
+     operatorID: String(options.operatorID || "").trim() || null,
+     physicalShipLimit: Math.max(0, toInt(options.physicalShipLimit, 0)),
++    cargoOwnerID: normalizePositiveInteger(options.cargoOwnerID, 0),
++    cargoCorporationID: normalizePositiveInteger(options.cargoCorporationID, 0),
++    jetcanNamePrefix: String(options.jetcanNamePrefix || "").trim() || null,
+     startupKey: String(options.startupKey || "").trim() || null,
+     createdByCharacterID: normalizePositiveInteger(options.createdByCharacterID, 0),
+     systemID: normalizePositiveInteger(options.systemID, 0),
+@@ -2805,6 +2816,48 @@ function destroyManagedMiningFleetsByOwner(options = {}) {
+   };
+ }
+ 
++function settleManagedMiningFleetCargo(scene, fleetID, options = {}) {
++  const fleetRecord = getManagedMiningFleet(fleetID, options);
++  if (!fleetRecord) {
++    return {
++      success: true,
++      data: { fleetID: toInt(fleetID, 0), transferredVolumeM3: 0, jetcanCount: 0 },
++    };
++  }
++  const activeScene = resolveFleetScene(scene, fleetRecord);
++  if (!activeScene || fleetRecord.onGridSupport !== true) {
++    return {
++      success: true,
++      data: {
++        fleetID: fleetRecord.fleetID,
++        transferredVolumeM3: 0,
++        jetcanCount: Object.keys(fleetRecord.jetcanRecordsByID || {}).length,
++      },
++    };
++  }
++  const nowMs = Math.max(0, toInt(options.nowMs, Date.now()));
++  let transferredVolumeM3 = 0;
++  for (const minerEntityID of fleetRecord.minerEntityIDs || []) {
++    const minerEntity = activeScene.getEntityByID(minerEntityID);
++    if (minerEntity) {
++      transferredVolumeM3 += routeMinerCargoToJetcans(
++        activeScene,
++        fleetRecord,
++        minerEntity,
++        nowMs,
++      );
++    }
++  }
++  return {
++    success: true,
++    data: {
++      fleetID: fleetRecord.fleetID,
++      transferredVolumeM3,
++      jetcanCount: Object.keys(fleetRecord.jetcanRecordsByID || {}).length,
++    },
++  };
++}
++
+ function triggerFleetAggression(scene, fleetRecord, options = {}) {
+   if (!scene || !fleetRecord) {
+     return {
+@@ -3849,6 +3902,7 @@ module.exports = {
+   getNpcOreCargoSummary,
+   getMiningFleetsForSystem,
+   getManagedMiningFleet,
++  settleManagedMiningFleetCargo,
+   finalizeOnGridMiningSupport,
+   cleanupMiningFleetSupport,
+   pruneMiningFleet,

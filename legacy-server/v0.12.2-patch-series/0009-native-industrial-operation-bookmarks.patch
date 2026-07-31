@@ -1,0 +1,1783 @@
+diff --git a/server/package.json b/server/package.json
+index 3113b7a..0a51846 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -37,6 +37,7 @@
+     "verify:industrial-mining-event": "node scripts/verifyIndustrialMiningEventHandler.js",
+     "verify:industrial-hirelings": "node scripts/verifyIndustrialHirelingContracts.js",
+     "verify:industrial-hireling-remote-sites": "node scripts/verifyIndustrialHirelingRemoteSites.js",
++    "verify:industrial-hireling-bookmarks": "node scripts/verifyIndustrialHirelingBookmarks.js",
+     "verify:x-command": "node scripts/verifyXCommandBridge.js",
+     "verify:living-mining-economy": "node scripts/verifyLivingMiningEconomy.js",
+     "verify:living-industry-economy": "node scripts/verifyLivingIndustryEconomy.js",
+diff --git a/server/scripts/verifyIndustrialHirelingBookmarks.js b/server/scripts/verifyIndustrialHirelingBookmarks.js
+new file mode 100644
+index 0000000..2f19c29
+--- /dev/null
++++ b/server/scripts/verifyIndustrialHirelingBookmarks.js
+@@ -0,0 +1,528 @@
++"use strict";
++
++const assert = require("node:assert/strict");
++const path = require("path");
++
++const {
++  MANAGED_SOURCE,
++  OPERATIONS_FOLDER_NAME,
++  createIndustrialHirelingBookmarkService,
++} = require(path.join(
++  __dirname,
++  "../src/services/industrialHirelings/industrialHirelingBookmarks",
++));
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function createFakeBookmarkRuntime(options = {}) {
++  let nextFolderID = 500001;
++  let nextBookmarkID = 900000001;
++  const folders = [];
++  const bookmarks = [];
++  const calls = {
++    addFolder: 0,
++    createBookmark: 0,
++    deleteBookmarks: 0,
++    updateBookmark: 0,
++    order: [],
++  };
++  const folderCapacity = Number.isFinite(Number(options.folderCapacity))
++    ? Number(options.folderCapacity)
++    : Number.POSITIVE_INFINITY;
++
++  function view(folder) {
++    return {
++      folder: clone(folder),
++      accessLevel: 1,
++      isActive: folder.isActive === true,
++    };
++  }
++
++  return {
++    calls,
++    folders,
++    bookmarks,
++    listFolderViews(characterID) {
++      return folders
++        .filter((folder) => folder.creatorID === characterID)
++        .map(view);
++    },
++    addFolder(characterID, options) {
++      calls.addFolder += 1;
++      calls.order.push("addFolder");
++      const folder = {
++        folderID: nextFolderID++,
++        folderName: options.folderName,
++        description: options.description,
++        creatorID: characterID,
++        isPersonal: options.isPersonal !== false,
++        isActive: true,
++      };
++      folders.push(folder);
++      return view(folder);
++    },
++    updateKnownFolderState(characterID, folderID, active) {
++      calls.order.push("updateKnownFolderState");
++      const folder = folders.find(
++        (candidate) =>
++          candidate.creatorID === characterID &&
++          candidate.folderID === folderID,
++      );
++      folder.isActive = active === true;
++      return { folder: view(folder), bookmarks: [], subfolders: [] };
++    },
++    getMyActiveBookmarks(characterID) {
++      const activeFolderIDs = new Set(
++        folders
++          .filter(
++            (folder) =>
++              folder.creatorID === characterID && folder.isActive === true,
++          )
++          .map((folder) => folder.folderID),
++      );
++      return {
++        folders: this.listFolderViews(characterID),
++        bookmarks: clone(
++          bookmarks.filter((bookmark) => activeFolderIDs.has(bookmark.folderID)),
++        ),
++        subfolders: [],
++      };
++    },
++    listBookmarksInFolder(characterID, folderID) {
++      return clone(
++        bookmarks.filter(
++          (bookmark) =>
++            bookmark.creatorID === characterID &&
++            bookmark.folderID === folderID,
++        ),
++      );
++    },
++    createBookmark(characterID, data) {
++      calls.createBookmark += 1;
++      calls.order.push("createBookmark");
++      const countInFolder = bookmarks.filter(
++        (bookmark) => bookmark.folderID === data.folderID,
++      ).length;
++      if (countInFolder >= folderCapacity) {
++        const error = new Error("FolderCapacityExceeded");
++        error.bookmarkError = "FolderCapacityExceeded";
++        throw error;
++      }
++      const bookmark = {
++        ...clone(data),
++        bookmarkID: nextBookmarkID++,
++        creatorID: characterID,
++      };
++      bookmarks.push(bookmark);
++      return { bookmark: clone(bookmark) };
++    },
++    updateBookmark(
++      characterID,
++      bookmarkID,
++      oldFolderID,
++      memo,
++      note,
++      subfolderID,
++      newFolderID,
++    ) {
++      calls.updateBookmark += 1;
++      calls.order.push("updateBookmark");
++      const bookmark = bookmarks.find(
++        (candidate) =>
++          candidate.creatorID === characterID &&
++          candidate.bookmarkID === bookmarkID &&
++          candidate.folderID === oldFolderID,
++      );
++      bookmark.memo = memo;
++      bookmark.note = note;
++      bookmark.subfolderID = subfolderID || null;
++      bookmark.folderID = newFolderID;
++      return {
++        bookmark: clone(bookmark),
++        oldFolderID,
++        newFolderID,
++      };
++    },
++    deleteBookmarks(characterID, folderID, bookmarkIDs) {
++      calls.deleteBookmarks += 1;
++      calls.order.push("deleteBookmarks");
++      const wanted = new Set(bookmarkIDs);
++      const deleted = [];
++      for (let index = bookmarks.length - 1; index >= 0; index -= 1) {
++        const bookmark = bookmarks[index];
++        if (
++          bookmark.creatorID === characterID &&
++          bookmark.folderID === folderID &&
++          wanted.has(bookmark.bookmarkID)
++        ) {
++          deleted.push(bookmark.bookmarkID);
++          bookmarks.splice(index, 1);
++        }
++      }
++      return deleted.sort((left, right) => left - right);
++    },
++  };
++}
++
++function createFakeNotifications() {
++  const events = [];
++  return {
++    events,
++    notifyFolderUpdated(folderID, folder) {
++      events.push({ type: "folderUpdated", folderID, name: folder.folderName });
++    },
++    notifyBookmarksAdded(folderID, bookmarks) {
++      events.push({ type: "added", folderID, ids: bookmarks.map((entry) => entry.bookmarkID) });
++    },
++    notifyBookmarksUpdated(folderID, bookmarks) {
++      events.push({ type: "updated", folderID, ids: bookmarks.map((entry) => entry.bookmarkID) });
++    },
++    notifyBookmarksRemoved(folderID, bookmarkIDs) {
++      events.push({ type: "removed", folderID, ids: [...bookmarkIDs] });
++    },
++  };
++}
++
++function makeService(options = {}) {
++  const runtime = createFakeBookmarkRuntime(options.runtimeOptions);
++  const notifications = createFakeNotifications();
++  const fakeWorldData = {
++    getAsteroidBeltByID(itemID) {
++      if (Number(itemID) !== 40342603) {
++        return null;
++      }
++      return {
++        itemID: 40342603,
++        typeID: 15,
++        solarSystemID: 30030141,
++        itemName: "Uitra I - Asteroid Belt 1",
++        position: { x: -37717647360, y: 849715200, z: -55091896320 },
++      };
++    },
++    getCelestialByID() {
++      return null;
++    },
++    getSolarSystemByID(systemID) {
++      return Number(systemID) === 30030141
++        ? { solarSystemID: 30030141, solarSystemName: "Uitra" }
++        : null;
++    },
++  };
++  return {
++    runtime,
++    notifications,
++    service: createIndustrialHirelingBookmarkService({
++      bookmarkRuntime: runtime,
++      bookmarkNotifications: notifications,
++      worldData: fakeWorldData,
++    }),
++  };
++}
++
++function verifyCreateAndIdempotence() {
++  const { runtime, notifications, service } = makeService();
++  const request = {
++    characterID: 9001,
++    contractID: "industrial-hireling-00000001",
++    siteID: 40342603,
++  };
++  const first = service.syncOperationBookmark(request);
++  assert.equal(first.success, true);
++  assert.equal(first.data.action, "created");
++  assert.equal(runtime.folders.length, 1);
++  assert.equal(runtime.folders[0].folderName, OPERATIONS_FOLDER_NAME);
++  assert.equal(runtime.bookmarks.length, 1);
++  assert.equal(runtime.bookmarks[0].locationID, 30030141);
++  assert.deepEqual(
++    { x: runtime.bookmarks[0].x, y: runtime.bookmarks[0].y, z: runtime.bookmarks[0].z },
++    { x: -37717647360, y: 849715200, z: -55091896320 },
++  );
++  assert.equal(runtime.bookmarks[0].metadata.source, MANAGED_SOURCE);
++  assert.equal(runtime.bookmarks[0].metadata.contractID, request.contractID);
++  assert.equal(runtime.bookmarks[0].metadata.siteID, request.siteID);
++  assert.deepEqual(
++    notifications.events.map((event) => event.type),
++    ["folderUpdated", "added"],
++  );
++  assert.equal(first.data.requiresClientFolderRefresh, true);
++
++  const second = service.syncOperationBookmark(request);
++  assert.equal(second.success, true);
++  assert.equal(second.data.action, "unchanged");
++  assert.equal(second.data.bookmark.bookmarkID, first.data.bookmark.bookmarkID);
++  assert.equal(runtime.calls.addFolder, 1);
++  assert.equal(runtime.calls.createBookmark, 1);
++  assert.equal(runtime.bookmarks.length, 1);
++  assert.equal(notifications.events.length, 2);
++}
++
++function verifyDirectContractAliases() {
++  const { runtime, service } = makeService();
++  const realContractShape = {
++    ownerCharacterID: 9101,
++    contractID: "industrial-hireling-00000017",
++    assignedSiteID: 40342603,
++    assignedSystemID: 30030141,
++  };
++  const result = service.syncOperationBookmark(realContractShape);
++  assert.equal(result.success, true);
++  assert.equal(result.data.action, "created");
++  assert.equal(result.data.siteID, realContractShape.assignedSiteID);
++  assert.equal(result.data.bookmark.creatorID, realContractShape.ownerCharacterID);
++  assert.equal(result.data.bookmark.locationID, realContractShape.assignedSystemID);
++  assert.equal(result.data.bookmark.metadata.contractID, realContractShape.contractID);
++  assert.equal(result.data.bookmark.metadata.siteID, realContractShape.assignedSiteID);
++  assert.equal(runtime.folders[0].creatorID, realContractShape.ownerCharacterID);
++}
++
++function verifyUpdateRetargetAndRemove() {
++  const { runtime, notifications, service } = makeService();
++  const base = {
++    characterID: 9001,
++    contractID: "industrial-hireling-00000002",
++    siteID: 40342603,
++  };
++  const created = service.syncOperationBookmark(base);
++  const updated = service.syncOperationBookmark({
++    ...base,
++    memo: "Quiet Resolve - Uitra Belt",
++    note: "Miner is operating normally.",
++  });
++  assert.equal(updated.success, true);
++  assert.equal(updated.data.action, "updated");
++  assert.equal(updated.data.bookmark.bookmarkID, created.data.bookmark.bookmarkID);
++  assert.equal(runtime.calls.updateBookmark, 1);
++  assert.equal(notifications.events.at(-1).type, "updated");
++
++  const retargeted = service.syncOperationBookmark({
++    ...base,
++    siteID: "uitra-anomaly-01",
++    site: {
++      siteID: "uitra-anomaly-01",
++      siteName: "Uitra Dense Ore Pocket",
++      solarSystemID: 30030141,
++      actualPosition: { x: 101, y: 202, z: 303 },
++    },
++  });
++  assert.equal(retargeted.success, true);
++  assert.equal(retargeted.data.action, "retargeted");
++  assert.deepEqual(
++    runtime.calls.order.slice(-2),
++    ["createBookmark", "deleteBookmarks"],
++  );
++  assert.equal(runtime.bookmarks.length, 1);
++  assert.notEqual(retargeted.data.bookmark.bookmarkID, created.data.bookmark.bookmarkID);
++  assert.equal(retargeted.data.deletedBookmarkIDs.length, 1);
++  assert.deepEqual(
++    { x: runtime.bookmarks[0].x, y: runtime.bookmarks[0].y, z: runtime.bookmarks[0].z },
++    { x: 101, y: 202, z: 303 },
++  );
++
++  const removed = service.removeOperationBookmark({
++    characterID: 9001,
++    contractID: base.contractID,
++  });
++  assert.equal(removed.success, true);
++  assert.equal(removed.data.action, "removed");
++  assert.equal(runtime.bookmarks.length, 0);
++  assert.equal(notifications.events.at(-1).type, "removed");
++  const removedAgain = service.removeOperationBookmark({
++    characterID: 9001,
++    contractID: base.contractID,
++  });
++  assert.equal(removedAgain.success, true);
++  assert.equal(removedAgain.data.action, "not_found");
++}
++
++function verifyDeduplicationAndIsolation() {
++  const { runtime, service } = makeService();
++  const first = service.syncOperationBookmark({
++    characterID: 9001,
++    contractID: "contract-a",
++    siteID: 40342603,
++  });
++  service.syncOperationBookmark({
++    characterID: 9001,
++    contractID: "contract-b",
++    siteID: 40342603,
++  });
++  runtime.bookmarks.push({
++    ...clone(first.data.bookmark),
++    bookmarkID: 999999999,
++  });
++  const deduplicated = service.syncOperationBookmark({
++    characterID: 9001,
++    contractID: "contract-a",
++    siteID: 40342603,
++  });
++  assert.equal(deduplicated.success, true);
++  assert.equal(deduplicated.data.action, "deduplicated");
++  assert.equal(
++    runtime.bookmarks.filter((bookmark) => bookmark.metadata.contractID === "contract-a").length,
++    1,
++  );
++  assert.equal(
++    runtime.bookmarks.filter((bookmark) => bookmark.metadata.contractID === "contract-b").length,
++    1,
++  );
++}
++
++function verifyValidationDoesNotCreateFolder() {
++  const { runtime, service } = makeService();
++  const invalid = service.syncOperationBookmark({
++    characterID: 9001,
++    contractID: "contract-missing-coordinates",
++    siteID: "unknown-site",
++    solarSystemID: 30030141,
++  });
++  assert.equal(invalid.success, false);
++  assert.equal(invalid.errorMsg, "INDUSTRIAL_BOOKMARK_COORDINATES_REQUIRED");
++  assert.equal(runtime.folders.length, 0);
++  assert.equal(runtime.bookmarks.length, 0);
++}
++
++function verifyRemovalFromInactiveFolder() {
++  const { runtime, service } = makeService();
++  const request = {
++    characterID: 9001,
++    contractID: "contract-inactive-folder",
++    siteID: 40342603,
++  };
++  assert.equal(service.syncOperationBookmark(request).success, true);
++  runtime.folders[0].isActive = false;
++  const removed = service.removeOperationBookmark(request);
++  assert.equal(removed.success, true);
++  assert.equal(removed.data.action, "removed");
++  assert.equal(runtime.bookmarks.length, 0);
++}
++
++function verifyRenamedAndMovedManagedCleanup() {
++  const { runtime, service } = makeService();
++  const renamedRequest = {
++    characterID: 9001,
++    contractID: "contract-renamed-folder",
++    siteID: 40342603,
++  };
++  assert.equal(service.syncOperationBookmark(renamedRequest).success, true);
++  runtime.folders[0].folderName = "My Mining Bookmarks";
++  const removedFromRenamed = service.removeOperationBookmark(renamedRequest);
++  assert.equal(removedFromRenamed.success, true);
++  assert.equal(removedFromRenamed.data.action, "removed");
++  assert.equal(runtime.bookmarks.length, 0);
++
++  const movedRequest = {
++    characterID: 9001,
++    contractID: "contract-moved-bookmark",
++    siteID: 40342603,
++  };
++  const created = service.syncOperationBookmark(movedRequest);
++  assert.equal(created.success, true);
++  const destinationFolder = {
++    folderID: 600001,
++    folderName: "Remote Industry",
++    description: "Player-managed folder",
++    creatorID: 9001,
++    isPersonal: true,
++    isActive: true,
++  };
++  runtime.folders.push(destinationFolder);
++  const movedBookmark = runtime.bookmarks.find(
++    (bookmark) => bookmark.bookmarkID === created.data.bookmark.bookmarkID,
++  );
++  movedBookmark.folderID = destinationFolder.folderID;
++  const removedFromMoved = service.removeOperationBookmark(movedRequest);
++  assert.equal(removedFromMoved.success, true);
++  assert.equal(removedFromMoved.data.action, "removed");
++  assert.deepEqual(
++    removedFromMoved.data.deletedBookmarkIDs,
++    [created.data.bookmark.bookmarkID],
++  );
++  assert.equal(runtime.bookmarks.length, 0);
++}
++
++function verifyFailedRetargetPreservesExistingBookmark() {
++  const { runtime, service } = makeService({
++    runtimeOptions: { folderCapacity: 1 },
++  });
++  const base = {
++    characterID: 9001,
++    contractID: "contract-capacity-retarget",
++    siteID: 40342603,
++  };
++  const first = service.syncOperationBookmark(base);
++  assert.equal(first.success, true);
++  runtime.calls.order.length = 0;
++
++  const retargeted = service.syncOperationBookmark({
++    ...base,
++    assignedSiteID: "uitra-capacity-anomaly",
++    siteID: "uitra-capacity-anomaly",
++    assignedSystemID: 30030141,
++    position: { x: 400, y: 500, z: 600 },
++  });
++  assert.equal(retargeted.success, false);
++  assert.equal(retargeted.errorMsg, "FolderCapacityExceeded");
++  assert.deepEqual(runtime.calls.order, ["createBookmark"]);
++  assert.equal(runtime.bookmarks.length, 1);
++  assert.equal(runtime.bookmarks[0].bookmarkID, first.data.bookmark.bookmarkID);
++  assert.equal(runtime.bookmarks[0].metadata.siteID, base.siteID);
++}
++
++function verifyInactiveOperationsFolderFallback() {
++  const { runtime, notifications, service } = makeService();
++  const activeFallback = {
++    folderID: 510001,
++    folderName: "Personal Locations",
++    description: "",
++    creatorID: 9001,
++    isPersonal: true,
++    isActive: true,
++  };
++  const inactiveOperations = {
++    folderID: 510002,
++    folderName: OPERATIONS_FOLDER_NAME,
++    description: "",
++    creatorID: 9001,
++    isPersonal: true,
++    isActive: false,
++  };
++  runtime.folders.push(activeFallback, inactiveOperations);
++  runtime.updateKnownFolderState = () => {
++    const error = new Error("TooManyActivePersonalBookmarkFolders");
++    error.bookmarkError = "TooManyActivePersonalBookmarkFolders";
++    throw error;
++  };
++
++  const result = service.syncOperationBookmark({
++    ownerCharacterID: 9001,
++    contractID: "contract-folder-fallback",
++    assignedSiteID: 40342603,
++    assignedSystemID: 30030141,
++  });
++  assert.equal(result.success, true);
++  assert.equal(result.data.fallbackFolder, true);
++  assert.equal(result.data.folderCreated, false);
++  assert.equal(result.data.requiresClientFolderRefresh, false);
++  assert.equal(result.data.folder.folderID, activeFallback.folderID);
++  assert.equal(runtime.bookmarks.length, 1);
++  assert.equal(runtime.bookmarks[0].folderID, activeFallback.folderID);
++  assert.equal(runtime.calls.addFolder, 0);
++  assert.equal(
++    notifications.events.some((event) => event.type === "folderUpdated"),
++    false,
++  );
++}
++
++verifyCreateAndIdempotence();
++verifyDirectContractAliases();
++verifyUpdateRetargetAndRemove();
++verifyDeduplicationAndIsolation();
++verifyValidationDoesNotCreateFolder();
++verifyRemovalFromInactiveFolder();
++verifyRenamedAndMovedManagedCleanup();
++verifyFailedRetargetPreservesExistingBookmark();
++verifyInactiveOperationsFolderFallback();
++
++console.log("Industrial hireling bookmark verification passed.");
+diff --git a/server/scripts/verifyIndustrialHirelingContracts.js b/server/scripts/verifyIndustrialHirelingContracts.js
+index b486531..b00c82f 100644
+--- a/server/scripts/verifyIndustrialHirelingContracts.js
++++ b/server/scripts/verifyIndustrialHirelingContracts.js
+@@ -324,6 +324,7 @@ function verifyPlayerCommandSurface() {
+   });
+   const nowMs = 1_910_000_000_000;
+   const runtimeCalls = [];
++  const bookmarkRemovals = [];
+   const hirelingRuntime = {
+     applyOrder(_session, contract) {
+       runtimeCalls.push(["apply", contract.contractID, contract.order]);
+@@ -398,8 +399,21 @@ function verifyPlayerCommandSurface() {
+   assert.equal(executeIndustrialHirelingCommand(
+     inSpaceSession,
+     "dismiss 1",
+-    { contractService: service, hirelingRuntime, nowMs: nowMs + 6 },
++    {
++      contractService: service,
++      hirelingRuntime,
++      nowMs: nowMs + 6,
++      config: makeConfig({ industrialHirelingsOperationBookmarksEnabled: true }),
++      bookmarkService: {
++        removeOperationBookmark(input) {
++          bookmarkRemovals.push(clone(input));
++          return { success: true, data: { action: "removed" } };
++        },
++      },
++    },
+   ).success, true);
++  assert.equal(bookmarkRemovals.length, 1);
++  assert.equal(bookmarkRemovals[0].contractID, "industrial-hireling-00000001");
+   assert.equal(service.listForCharacter(777).data.contracts.length, 0);
+   assert.deepEqual(runtimeCalls, [
+     ["apply", "industrial-hireling-00000001", ORDER.SUPPORT_MINING],
+@@ -878,7 +892,7 @@ function verifySchedulerBoundsCargoAndExpiryWork() {
+   let intervalDelay = 0;
+   let timerCleared = false;
+   const scheduler = createIndustrialHirelingScheduler({
+-    config: makeConfig(),
++    config: makeConfig({ industrialHirelingsOperationBookmarksEnabled: true }),
+     now: () => 1_950_000_000_000,
+     cargoCustody: {
+       reconcileDueManifests(nowMs, options) {
+@@ -900,6 +914,12 @@ function verifySchedulerBoundsCargoAndExpiryWork() {
+         return { success: true };
+       },
+     },
++    bookmarkLifecycle: {
++      removeContractBookmark(contract) {
++        calls.push(["removeBookmark", contract.contractID]);
++        return { success: true };
++      },
++    },
+     setIntervalFn(callback, delay) {
+       intervalCallback = callback;
+       intervalDelay = delay;
+@@ -911,10 +931,11 @@ function verifySchedulerBoundsCargoAndExpiryWork() {
+   assert.equal(started.success, true);
+   assert.equal(intervalDelay, 5000);
+   assert.equal(typeof intervalCallback, "function");
+-  assert.deepEqual(calls.slice(0, 3).map((entry) => entry[0]), [
++  assert.deepEqual(calls.slice(0, 4).map((entry) => entry[0]), [
+     "cargo",
+     "expiry",
+     "standDown",
++    "removeBookmark",
+   ]);
+   scheduler.stop();
+   assert.equal(timerCleared, true);
+diff --git a/server/scripts/verifyIndustrialHirelingRemoteSites.js b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+index daf37e8..134e3dc 100644
+--- a/server/scripts/verifyIndustrialHirelingRemoteSites.js
++++ b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+@@ -103,6 +103,7 @@ function makeConfig(overrides = {}) {
+     livingUniverseEnabled: true,
+     industrialHirelingsEnabled: true,
+     industrialHirelingsRemoteSitesEnabled: true,
++    industrialHirelingsOperationBookmarksEnabled: true,
+     industrialHirelingsMiningEnabled: true,
+     industrialHirelingsHaulingEnabled: true,
+     industrialHirelingsMaxActivePerCharacter: 4,
+@@ -574,6 +575,7 @@ function verifyOrderAssignmentSemantics() {
+   }, 2_006_000_000_001).data;
+ 
+   let commandAppliedContract = null;
++  const commandBookmarkSyncs = [];
+   const commandMine = executeIndustrialHirelingCommand(
+     {
+       characterID: 7010,
+@@ -589,6 +591,12 @@ function verifyOrderAssignmentSemantics() {
+           return { success: true, data: { contract: orderedContract } };
+         },
+       },
++      bookmarkService: {
++        syncOperationBookmark(input) {
++          commandBookmarkSyncs.push(clone(input));
++          return { success: true, data: { action: "created" } };
++        },
++      },
+       nowMs: 2_006_000_000_002,
+     },
+   );
+@@ -596,6 +604,8 @@ function verifyOrderAssignmentSemantics() {
+   assert.equal(commandAppliedContract.assignedSiteID, 401);
+   assert.equal(commandAppliedContract.assignedSystemID, 102);
+   assert.equal(commandAppliedContract.assignedTargetID, 401);
++  assert.equal(commandBookmarkSyncs.length, 1);
++  assert.equal(commandBookmarkSyncs[0].siteID, 401);
+   contract = service.listForCharacter(7010).data.contracts[0];
+ 
+   contract = service.issueOrder({
+@@ -777,6 +787,7 @@ function verifyXCommandPayloadAndAction() {
+     homeStationID: 601,
+   }, 2_010_000_000_000);
+   let appliedContract = null;
++  const bookmarkSyncs = [];
+   const result = assignMinerToSite(
+     7002,
+     hired.data.contractID,
+@@ -793,12 +804,24 @@ function verifyXCommandPayloadAndAction() {
+         },
+         standDown() { throw new Error("a fresh contract must not be stood down"); },
+       },
++      bookmarkService: {
++        syncOperationBookmark(input) {
++          bookmarkSyncs.push(clone(input));
++          return {
++            success: true,
++            data: { action: "created", requiresClientFolderRefresh: true },
++          };
++        },
++      },
+       nowMs: 2_010_000_000_001,
+     },
+   );
+   assert.equal(result.success, true);
+   assert.match(result.message, /will deploy when a capsuleer enters that system/i);
+   assert.equal(appliedContract.assignedSiteID, 401);
++  assert.equal(bookmarkSyncs.length, 1);
++  assert.equal(bookmarkSyncs[0].contractID, hired.data.contractID);
++  assert.match(result.message, /native bookmark is in Industrial Operations/);
+   assert.equal(result.data.contracts[0].assignedSiteName, "Remote IV - Asteroid Belt 1");
+   assert.equal(result.data.contracts[0].assignedSystemName, "Remote");
+   assert.equal(result.data.contracts[0].phase, "awaiting_deployment");
+@@ -866,6 +889,11 @@ function verifyXCommandStateChangedMessaging() {
+           };
+         },
+       },
++      bookmarkService: {
++        syncOperationBookmark() {
++          return { success: true, data: { action: "unchanged" } };
++        },
++      },
+       nowMs: 2_023_000_000_001,
+     },
+   );
+@@ -1070,6 +1098,9 @@ function verifyMissingFleetHullLossStaysStandby() {
+           contractService: service,
+           config,
+           hirelingRuntime: runtime,
++          bookmarkService: {
++            syncOperationBookmark() { return { success: true, data: { action: "unchanged" } }; },
++          },
+           nowMs: nowMs + 3,
+         },
+       );
+diff --git a/server/src/config/index.js b/server/src/config/index.js
+index 5eb1ee4..92afff6 100644
+--- a/server/src/config/index.js
++++ b/server/src/config/index.js
+@@ -2308,6 +2308,15 @@ const CONFIG_ENTRY_DEFINITIONS = [
+     ],
+     validValues: "true or false.",
+   },
++  {
++    key: "industrialHirelingsOperationBookmarksEnabled",
++    defaultValue: true,
++    envVar: "EVEJS_INDUSTRIAL_HIRELINGS_OPERATION_BOOKMARKS_ENABLED",
++    envType: "boolean",
++    description:
++      "Maintains native personal bookmarks for assigned industrial operation sites while remote-site operations are enabled.",
++    validValues: "true or false.",
++  },
+   {
+     key: "industrialHirelingsMaxActivePerCharacter",
+     defaultValue: 2,
+diff --git a/server/src/services/bookmark/bookmarkRuntimeState.js b/server/src/services/bookmark/bookmarkRuntimeState.js
+index 4c35e30..9c686ba 100644
+--- a/server/src/services/bookmark/bookmarkRuntimeState.js
++++ b/server/src/services/bookmark/bookmarkRuntimeState.js
+@@ -644,6 +644,14 @@ function getMyActiveBookmarks(characterID) {
+   };
+ }
+ 
++function listBookmarksInFolder(characterID, folderID) {
++  const numericCharacterID = ensureCharacterReady(characterID);
++  const view = getFolderInfo(numericCharacterID, folderID);
++  return access
++    .listBookmarksForFolder(view.folder.folderID)
++    .map((bookmark) => cloneRecord(bookmark));
++}
++
+ function getBookmark(bookmarkID) {
+   ensureLoaded();
+   cleanupExpiredBookmarks();
+@@ -1338,6 +1346,7 @@ module.exports = {
+   getGroupForCharacter,
+   getGroupsManyForCharacter,
+   getMyActiveBookmarks,
++  listBookmarksInFolder,
+   listFolderViews,
+   listFoldersWithAdminAccess,
+   listGroupsForCharacter,
+diff --git a/server/src/services/industrialHirelings/industrialHirelingBookmarkLifecycle.js b/server/src/services/industrialHirelings/industrialHirelingBookmarkLifecycle.js
+new file mode 100644
+index 0000000..4c473c6
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingBookmarkLifecycle.js
+@@ -0,0 +1,107 @@
++"use strict";
++
++const path = require("path");
++
++function getDefaultConfig() {
++  return require(path.join(__dirname, "../../config"));
++}
++
++function getDefaultBookmarkService() {
++  const bookmarks = require("./industrialHirelingBookmarks");
++  return {
++    removeOperationBookmark: bookmarks.removeIndustrialOperationBookmark,
++    syncOperationBookmark: bookmarks.syncIndustrialOperationBookmark,
++  };
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Math.trunc(Number(value) || 0);
++  return numeric > 0 ? numeric : fallback;
++}
++
++function isEnabled(options = {}) {
++  const config = options.config || getDefaultConfig();
++  return config.industrialHirelingsOperationBookmarksEnabled === true;
++}
++
++function skipped(reason) {
++  return { success: true, data: { skipped: true, reason } };
++}
++
++function syncContractBookmark(contract, options = {}) {
++  if (!isEnabled(options)) return skipped("disabled");
++  const ownerCharacterID = toPositiveInt(
++    contract && (contract.ownerCharacterID || contract.characterID),
++    0,
++  );
++  const contractID = String(contract && contract.contractID || "").trim();
++  const assignedSiteID = toPositiveInt(contract && contract.assignedSiteID, 0);
++  if (!ownerCharacterID || !contractID || !assignedSiteID) {
++    return skipped("no_site_assignment");
++  }
++  try {
++    const service = options.bookmarkService || getDefaultBookmarkService();
++    return service.syncOperationBookmark({
++      ...contract,
++      characterID: ownerCharacterID,
++      contractID,
++      siteID: assignedSiteID,
++    });
++  } catch (error) {
++    return {
++      success: false,
++      errorMsg: String(error && error.code || "INDUSTRIAL_BOOKMARK_SYNC_FAILED"),
++    };
++  }
++}
++
++function removeContractBookmark(contract, options = {}) {
++  if (!isEnabled(options)) return skipped("disabled");
++  const ownerCharacterID = toPositiveInt(
++    contract && (contract.ownerCharacterID || contract.characterID),
++    0,
++  );
++  const contractID = String(contract && contract.contractID || "").trim();
++  if (!ownerCharacterID || !contractID) {
++    return skipped("contract_identity_missing");
++  }
++  try {
++    const service = options.bookmarkService || getDefaultBookmarkService();
++    return service.removeOperationBookmark({
++      characterID: ownerCharacterID,
++      contractID,
++    });
++  } catch (error) {
++    return {
++      success: false,
++      errorMsg: String(error && error.code || "INDUSTRIAL_BOOKMARK_REMOVE_FAILED"),
++    };
++  }
++}
++
++function formatBookmarkMessage(result) {
++  if (!result || result.success !== true) {
++    return "The operation is active, but its native bookmark could not be updated.";
++  }
++  const data = result.data || {};
++  if (data.skipped === true || data.action === "unchanged" || data.action === "not_found") {
++    return "";
++  }
++  if (data.fallbackFolder === true) {
++    return "Its native operation bookmark was saved in an active personal folder.";
++  }
++  if (data.requiresClientFolderRefresh === true) {
++    return "Its native bookmark is in Industrial Operations; reopen Locations once if the new folder is not visible yet.";
++  }
++  if (["created", "retargeted", "updated", "deduplicated"].includes(String(data.action || ""))) {
++    return "Its native Industrial Operations bookmark is up to date.";
++  }
++  return "";
++}
++
++module.exports = {
++  formatBookmarkMessage,
++  isEnabled,
++  removeContractBookmark,
++  syncContractBookmark,
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingBookmarks.js b/server/src/services/industrialHirelings/industrialHirelingBookmarks.js
+new file mode 100644
+index 0000000..e76eba8
+--- /dev/null
++++ b/server/src/services/industrialHirelings/industrialHirelingBookmarks.js
+@@ -0,0 +1,744 @@
++"use strict";
++
++const path = require("path");
++
++const bookmarkRuntime = require(path.join(
++  __dirname,
++  "../bookmark/bookmarkRuntimeState",
++));
++const bookmarkNotifications = require(path.join(
++  __dirname,
++  "../bookmark/bookmarkNotifications",
++));
++const bookmarkConstants = require(path.join(
++  __dirname,
++  "../bookmark/bookmarkConstants",
++));
++const worldData = require(path.join(__dirname, "../../space/worldData"));
++
++const OPERATIONS_FOLDER_NAME = "Industrial Operations";
++const OPERATIONS_FOLDER_DESCRIPTION =
++  "Warpable locations maintained by your industrial hireling contracts.";
++const MANAGED_SOURCE = "industrial_hirelings";
++const COORDINATE_TOLERANCE_METERS = 1;
++
++function clone(value) {
++  return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
++}
++
++function isPlainObject(value) {
++  return Boolean(value && typeof value === "object" && !Array.isArray(value));
++}
++
++function toPositiveInt(value, fallback = 0) {
++  const numeric = Number(value);
++  return Number.isFinite(numeric) && numeric > 0
++    ? Math.trunc(numeric)
++    : fallback;
++}
++
++function toOptionalInt(value) {
++  const numeric = toPositiveInt(value, 0);
++  return numeric > 0 ? numeric : null;
++}
++
++function firstPositiveInt(...values) {
++  for (const value of values) {
++    const numeric = toPositiveInt(value, 0);
++    if (numeric > 0) {
++      return numeric;
++    }
++  }
++  return 0;
++}
++
++function firstText(...values) {
++  for (const value of values) {
++    if (value === undefined || value === null) {
++      continue;
++    }
++    const text = String(value).trim();
++    if (text) {
++      return text;
++    }
++  }
++  return "";
++}
++
++function normalizeSiteID(value) {
++  if (typeof value === "number" && Number.isFinite(value)) {
++    const numeric = Math.trunc(value);
++    return numeric > 0 ? numeric : null;
++  }
++  const text = firstText(value);
++  if (!text) {
++    return null;
++  }
++  if (/^\d+$/.test(text)) {
++    const numeric = Number(text);
++    return numeric > 0 ? numeric : null;
++  }
++  return text.slice(0, 160);
++}
++
++function industrialBookmarkError(code) {
++  const error = new Error(String(code || "INDUSTRIAL_BOOKMARK_ERROR"));
++  error.industrialBookmarkError = String(
++    code || "INDUSTRIAL_BOOKMARK_ERROR",
++  );
++  return error;
++}
++
++function errorCode(error) {
++  return String(
++    (error &&
++      (error.industrialBookmarkError ||
++        error.bookmarkError ||
++        error.errorMsg ||
++        error.message)) ||
++      "INDUSTRIAL_BOOKMARK_ERROR",
++  );
++}
++
++function success(data) {
++  return { success: true, data };
++}
++
++function failure(error) {
++  return { success: false, errorMsg: errorCode(error) };
++}
++
++function readPosition(source) {
++  if (!isPlainObject(source)) {
++    return null;
++  }
++  const nestedKeys = [
++    "position",
++    "actualPosition",
++    "coordinates",
++    "center",
++    "assignmentPosition",
++    "targetPosition",
++  ];
++  const candidates = [source];
++  for (const key of nestedKeys) {
++    if (isPlainObject(source[key])) {
++      candidates.push(source[key]);
++    }
++  }
++  for (const candidate of candidates) {
++    const x = Number(candidate.x);
++    const y = Number(candidate.y);
++    const z = Number(candidate.z);
++    if (
++      Number.isFinite(x) &&
++      Number.isFinite(y) &&
++      Number.isFinite(z) &&
++      !(x === 0 && y === 0 && z === 0)
++    ) {
++      return { x, y, z };
++    }
++  }
++  return null;
++}
++
++function resolveWorldSite(siteID, sources, world) {
++  const lookupIDs = [];
++  for (const value of [
++    siteID,
++    ...sources.map((source) =>
++      firstPositiveInt(
++        source && source.itemID,
++        source && source.siteID,
++        source && source.assignedSiteID,
++        source && source.assignedTargetID,
++      )),
++  ]) {
++    const numeric = toPositiveInt(value, 0);
++    if (numeric > 0 && !lookupIDs.includes(numeric)) {
++      lookupIDs.push(numeric);
++    }
++  }
++
++  for (const itemID of lookupIDs) {
++    if (world && typeof world.getAsteroidBeltByID === "function") {
++      const belt = world.getAsteroidBeltByID(itemID);
++      if (belt) {
++        return belt;
++      }
++    }
++    if (world && typeof world.getCelestialByID === "function") {
++      const celestial = world.getCelestialByID(itemID);
++      if (celestial) {
++        return celestial;
++      }
++    }
++  }
++  return null;
++}
++
++function resolveAssignmentTarget(input = {}, world = worldData) {
++  if (!isPlainObject(input)) {
++    throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_ASSIGNMENT_REQUIRED");
++  }
++  const assignment = isPlainObject(input.assignment) ? input.assignment : {};
++  const site = isPlainObject(input.site) ? input.site : {};
++  const siteID = normalizeSiteID(
++    input.siteID ??
++      input.assignedSiteID ??
++      site.siteID ??
++      site.itemID ??
++      assignment.siteID ??
++      assignment.assignedSiteID ??
++      assignment.assignedTargetID,
++  );
++  if (siteID === null) {
++    throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_SITE_REQUIRED");
++  }
++
++  const explicitSources = [input, site, assignment];
++  const staticSite = resolveWorldSite(siteID, explicitSources, world);
++  const sources = staticSite
++    ? [...explicitSources, staticSite]
++    : explicitSources;
++  const position = sources.map(readPosition).find(Boolean) || null;
++  if (!position) {
++    throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_COORDINATES_REQUIRED");
++  }
++
++  const solarSystemID = firstPositiveInt(
++    input.solarSystemID,
++    input.systemID,
++    input.assignedSystemID,
++    input.locationID,
++    site.solarSystemID,
++    site.systemID,
++    site.locationID,
++    assignment.solarSystemID,
++    assignment.systemID,
++    assignment.assignedSystemID,
++    assignment.locationID,
++    staticSite && staticSite.solarSystemID,
++    staticSite && staticSite.systemID,
++    staticSite && staticSite.locationID,
++  );
++  if (solarSystemID <= 0) {
++    throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_SYSTEM_REQUIRED");
++  }
++
++  const staticItemID = firstPositiveInt(
++    input.bookmarkItemID,
++    site.itemID,
++    staticSite && staticSite.itemID,
++  );
++  const typeID = firstPositiveInt(
++    input.typeID,
++    site.typeID,
++    staticSite && staticSite.typeID,
++    bookmarkConstants.TYPE_SOLAR_SYSTEM,
++  );
++  const solarSystem =
++    world && typeof world.getSolarSystemByID === "function"
++      ? world.getSolarSystemByID(solarSystemID)
++      : null;
++  const siteName = firstText(
++    input.siteName,
++    input.assignedSiteName,
++    input.label,
++    site.siteName,
++    site.itemName,
++    site.name,
++    staticSite && staticSite.itemName,
++    staticSite && staticSite.name,
++    `Site ${String(siteID)}`,
++  );
++  const systemName = firstText(
++    input.systemName,
++    input.assignedSystemName,
++    site.systemName,
++    solarSystem && solarSystem.solarSystemName,
++  );
++
++  return {
++    siteID,
++    siteName,
++    systemName,
++    itemID: staticItemID || null,
++    typeID,
++    locationID: solarSystemID,
++    x: position.x,
++    y: position.y,
++    z: position.z,
++  };
++}
++
++function unwrapFolderView(value) {
++  if (!value) {
++    return null;
++  }
++  if (value.folder && value.folder.folderID) {
++    return value;
++  }
++  if (value.folder && value.folder.folder && value.folder.folder.folderID) {
++    return value.folder;
++  }
++  return null;
++}
++
++function isOperationsFolderView(view, characterID) {
++  const folder = view && view.folder;
++  return Boolean(
++    folder &&
++      folder.isPersonal !== false &&
++      toPositiveInt(folder.creatorID, 0) === characterID &&
++      String(folder.folderName || "") === OPERATIONS_FOLDER_NAME,
++  );
++}
++
++function metadataFor(input, target, contractID) {
++  const customMetadata = isPlainObject(input.metadata)
++    ? clone(input.metadata)
++    : {};
++  return {
++    ...customMetadata,
++    source: MANAGED_SOURCE,
++    industrialOperation: true,
++    contractID,
++    siteID: target.siteID,
++    solarSystemID: target.locationID,
++  };
++}
++
++function isManagedBookmark(bookmark) {
++  const metadata = bookmark && bookmark.metadata;
++  return Boolean(
++    isPlainObject(metadata) &&
++      metadata.source === MANAGED_SOURCE &&
++      metadata.industrialOperation === true &&
++      firstText(metadata.contractID),
++  );
++}
++
++function tagEquals(left, right) {
++  return String(left ?? "") === String(right ?? "");
++}
++
++function stableSerialize(value) {
++  if (Array.isArray(value)) {
++    return `[${value.map(stableSerialize).join(",")}]`;
++  }
++  if (isPlainObject(value)) {
++    return `{${Object.keys(value)
++      .sort()
++      .map((key) => `${JSON.stringify(key)}:${stableSerialize(value[key])}`)
++      .join(",")}}`;
++  }
++  return JSON.stringify(value);
++}
++
++function numbersNear(left, right) {
++  const leftNumber = Number(left);
++  const rightNumber = Number(right);
++  return (
++    Number.isFinite(leftNumber) &&
++    Number.isFinite(rightNumber) &&
++    Math.abs(leftNumber - rightNumber) <= COORDINATE_TOLERANCE_METERS
++  );
++}
++
++function bookmarkTargetMatches(bookmark, desired) {
++  return Boolean(
++    bookmark &&
++      toPositiveInt(bookmark.locationID, 0) === desired.locationID &&
++      toOptionalInt(bookmark.itemID) === toOptionalInt(desired.itemID) &&
++      toPositiveInt(bookmark.typeID, bookmarkConstants.TYPE_SOLAR_SYSTEM) ===
++        desired.typeID &&
++      numbersNear(bookmark.x, desired.x) &&
++      numbersNear(bookmark.y, desired.y) &&
++      numbersNear(bookmark.z, desired.z) &&
++      stableSerialize(bookmark.metadata || {}) ===
++        stableSerialize(desired.metadata || {}),
++  );
++}
++
++function createIndustrialHirelingBookmarkService(options = {}) {
++  const runtime = options.bookmarkRuntime || bookmarkRuntime;
++  const notifications =
++    options.bookmarkNotifications || bookmarkNotifications;
++  const world = options.worldData || worldData;
++
++  function listFolderViews(characterID) {
++    if (typeof runtime.listFolderViews !== "function") {
++      throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_RUNTIME_UNAVAILABLE");
++    }
++    return runtime.listFolderViews(characterID) || [];
++  }
++
++  function findOperationsFolders(characterID) {
++    return listFolderViews(characterID)
++      .filter((view) => isOperationsFolderView(view, characterID))
++      .sort((left, right) => {
++        if (left.isActive !== right.isActive) {
++          return left.isActive ? -1 : 1;
++        }
++        return left.folder.folderID - right.folder.folderID;
++      });
++  }
++
++  function ensureOperationsFolder(characterIDInput) {
++    try {
++      const characterID = toPositiveInt(characterIDInput, 0);
++      if (characterID <= 0) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CHARACTER_REQUIRED");
++      }
++      const ownedPersonalViews = listFolderViews(characterID).filter((candidate) => (
++        candidate &&
++        candidate.folder &&
++        candidate.folder.isPersonal !== false &&
++        toPositiveInt(candidate.folder.creatorID, 0) === characterID
++      ));
++      let view = findOperationsFolders(characterID)[0] || null;
++      let created = false;
++      let fallbackFolder = false;
++      if (!view) {
++        if (typeof runtime.addFolder !== "function") {
++          throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_RUNTIME_UNAVAILABLE");
++        }
++        view = unwrapFolderView(
++          runtime.addFolder(characterID, {
++            isPersonal: true,
++            folderName: OPERATIONS_FOLDER_NAME,
++            description: OPERATIONS_FOLDER_DESCRIPTION,
++          }),
++        );
++        created = true;
++      }
++      if (!view) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_FOLDER_CREATE_FAILED");
++      }
++
++      if (view.isActive !== true) {
++        try {
++          if (typeof runtime.updateKnownFolderState === "function") {
++            const activated = runtime.updateKnownFolderState(
++              characterID,
++              view.folder.folderID,
++              true,
++            );
++            view = unwrapFolderView(activated) || view;
++          }
++        } catch (_) {
++          // Reaching the native active-folder limit is recoverable: place the
++          // managed bookmark in an already-active personal folder instead.
++        }
++      }
++      if (view.isActive !== true) {
++        const activeFallback = ownedPersonalViews.find((candidate) => candidate.isActive === true) || null;
++        if (!activeFallback) {
++          throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_FOLDER_INACTIVE");
++        }
++        view = activeFallback;
++        fallbackFolder = true;
++      }
++      return success({
++        characterID,
++        created,
++        fallbackFolder,
++        folder: clone(view.folder),
++        view: clone(view),
++      });
++    } catch (error) {
++      return failure(error);
++    }
++  }
++
++  function listManagedBookmarks(characterID, filters = {}) {
++    const ownedFolderViews = listFolderViews(characterID).filter((view) => (
++      view &&
++      view.folder &&
++      view.folder.isPersonal !== false &&
++      toPositiveInt(view.folder.creatorID, 0) === characterID
++    ));
++    if (ownedFolderViews.length <= 0) return { folderViews: [], bookmarks: [] };
++    const folderIDs = new Set(
++      ownedFolderViews.map((view) => toPositiveInt(view.folder.folderID, 0)),
++    );
++    let allBookmarks = [];
++    if (typeof runtime.listBookmarksInFolder === "function") {
++      allBookmarks = ownedFolderViews.flatMap((view) =>
++        runtime.listBookmarksInFolder(characterID, view.folder.folderID) || [],
++      );
++    } else if (typeof runtime.getMyActiveBookmarks === "function") {
++      const state = runtime.getMyActiveBookmarks(characterID) || {};
++      allBookmarks = Array.isArray(state.bookmarks) ? state.bookmarks : [];
++    } else {
++      throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_RUNTIME_UNAVAILABLE");
++    }
++    const bookmarks = allBookmarks
++      .filter((bookmark) => folderIDs.has(toPositiveInt(bookmark.folderID, 0)))
++      .filter(isManagedBookmark)
++      .filter((bookmark) =>
++        filters.contractID === undefined
++          ? true
++          : tagEquals(bookmark.metadata.contractID, filters.contractID),
++      )
++      .filter((bookmark) =>
++        filters.siteID === undefined
++          ? true
++          : tagEquals(bookmark.metadata.siteID, filters.siteID),
++      )
++      .sort((left, right) => left.bookmarkID - right.bookmarkID);
++    const managedFolderIDs = new Set(
++      bookmarks.map((bookmark) => toPositiveInt(bookmark.folderID, 0)),
++    );
++    const folderViews = ownedFolderViews.filter((view) => (
++      isOperationsFolderView(view, characterID) ||
++      managedFolderIDs.has(toPositiveInt(view.folder.folderID, 0))
++    ));
++    return { folderViews, bookmarks };
++  }
++
++  function notify(method, ...args) {
++    try {
++      if (notifications && typeof notifications[method] === "function") {
++        notifications[method](...args);
++        return true;
++      }
++    } catch (error) {
++      return false;
++    }
++    return false;
++  }
++
++  function deleteBookmarks(characterID, bookmarks) {
++    const byFolderID = new Map();
++    for (const bookmark of bookmarks) {
++      const folderID = toPositiveInt(bookmark && bookmark.folderID, 0);
++      const bookmarkID = toPositiveInt(bookmark && bookmark.bookmarkID, 0);
++      if (folderID <= 0 || bookmarkID <= 0) {
++        continue;
++      }
++      if (!byFolderID.has(folderID)) {
++        byFolderID.set(folderID, []);
++      }
++      byFolderID.get(folderID).push(bookmarkID);
++    }
++
++    const deletedBookmarkIDs = [];
++    for (const [folderID, bookmarkIDs] of byFolderID) {
++      const deleted = runtime.deleteBookmarks(
++        characterID,
++        folderID,
++        bookmarkIDs,
++      );
++      const actualDeleted = Array.isArray(deleted) ? deleted : [];
++      if (actualDeleted.length > 0) {
++        deletedBookmarkIDs.push(...actualDeleted);
++        notify("notifyBookmarksRemoved", folderID, actualDeleted);
++      }
++    }
++    return deletedBookmarkIDs;
++  }
++
++  function syncOperationBookmark(input = {}) {
++    try {
++      const characterID = firstPositiveInt(
++        input.characterID,
++        input.ownerCharacterID,
++        input.assignment && input.assignment.ownerCharacterID,
++      );
++      const contractID = firstText(input.contractID).slice(0, 160);
++      if (characterID <= 0) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CHARACTER_REQUIRED");
++      }
++      if (!contractID) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CONTRACT_REQUIRED");
++      }
++      const target = resolveAssignmentTarget(input, world);
++      const folderResult = ensureOperationsFolder(characterID);
++      if (!folderResult.success) {
++        return folderResult;
++      }
++      const folder = folderResult.data.folder;
++      if (folderResult.data.created && folderResult.data.fallbackFolder !== true) {
++        notify("notifyFolderUpdated", folder.folderID, folder);
++      }
++      const metadata = metadataFor(input, target, contractID);
++      const memo = firstText(
++        input.memo,
++        input.bookmarkName,
++        `Industrial: ${target.siteName}`,
++      ).slice(0, 100);
++      const note = firstText(
++        input.note,
++        input.description,
++        [
++          `Industrial hireling contract ${contractID}.`,
++          target.systemName ? `System: ${target.systemName}.` : "",
++          `Site: ${target.siteName}.`,
++        ]
++          .filter(Boolean)
++          .join(" "),
++      ).slice(0, 3900);
++      const desired = {
++        folderID: folder.folderID,
++        itemID: target.itemID,
++        typeID: target.typeID,
++        memo,
++        note,
++        x: target.x,
++        y: target.y,
++        z: target.z,
++        locationID: target.locationID,
++        subfolderID: null,
++        metadata,
++      };
++      const managed = listManagedBookmarks(characterID, { contractID }).bookmarks;
++      const hadManagedBookmark = managed.length > 0;
++      const sameSite = managed.filter((bookmark) =>
++        tagEquals(bookmark.metadata.siteID, target.siteID),
++      );
++      let canonical = sameSite[0] || null;
++      let action = "unchanged";
++      const deletedBookmarkIDs = [];
++
++      if (!canonical || !bookmarkTargetMatches(canonical, desired)) {
++        // Keep the previous warp target intact until its replacement exists.
++        // A full folder therefore rejects the retarget instead of losing the
++        // only managed bookmark for this contract.
++        const created = runtime.createBookmark(characterID, desired);
++        canonical = created && created.bookmark;
++        if (!canonical) {
++          throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CREATE_FAILED");
++        }
++        notify("notifyBookmarksAdded", folder.folderID, [canonical]);
++        action = hadManagedBookmark ? "retargeted" : "created";
++      } else if (canonical.memo !== memo || canonical.note !== note) {
++        const updated = runtime.updateBookmark(
++          characterID,
++          canonical.bookmarkID,
++          canonical.folderID,
++          memo,
++          note,
++          canonical.subfolderID,
++          canonical.folderID,
++          false,
++        );
++        canonical = updated && updated.bookmark;
++        if (!canonical) {
++          throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_UPDATE_FAILED");
++        }
++        notify("notifyBookmarksUpdated", canonical.folderID, [canonical]);
++        action = "updated";
++      }
++
++      const stale = managed.filter(
++        (bookmark) => bookmark.bookmarkID !== canonical.bookmarkID,
++      );
++      deletedBookmarkIDs.push(...deleteBookmarks(characterID, stale));
++      if (action === "unchanged" && deletedBookmarkIDs.length > 0) {
++        action = "deduplicated";
++      }
++      return success({
++        action,
++        bookmark: clone(canonical),
++        contractID,
++        siteID: target.siteID,
++        folder: clone(folder),
++        folderCreated: folderResult.data.created,
++        fallbackFolder: folderResult.data.fallbackFolder === true,
++        requiresClientFolderRefresh:
++          folderResult.data.created === true && folderResult.data.fallbackFolder !== true,
++        deletedBookmarkIDs,
++      });
++    } catch (error) {
++      return failure(error);
++    }
++  }
++
++  function removeOperationBookmark(input = {}) {
++    try {
++      const characterID = firstPositiveInt(
++        input.characterID,
++        input.ownerCharacterID,
++        input.assignment && input.assignment.ownerCharacterID,
++      );
++      const contractID = firstText(input.contractID).slice(0, 160);
++      if (characterID <= 0) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CHARACTER_REQUIRED");
++      }
++      if (!contractID) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CONTRACT_REQUIRED");
++      }
++      const siteID =
++        input.siteID === undefined || input.siteID === null
++          ? undefined
++          : normalizeSiteID(input.siteID);
++      if (siteID === null) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_SITE_REQUIRED");
++      }
++      const matches = listManagedBookmarks(characterID, {
++        contractID,
++        siteID,
++      }).bookmarks;
++      const deletedBookmarkIDs = deleteBookmarks(characterID, matches);
++      return success({
++        action: deletedBookmarkIDs.length > 0 ? "removed" : "not_found",
++        characterID,
++        contractID,
++        siteID: siteID === undefined ? null : siteID,
++        deletedBookmarkIDs,
++      });
++    } catch (error) {
++      return failure(error);
++    }
++  }
++
++  function findOperationBookmarks(input = {}) {
++    try {
++      const characterID = firstPositiveInt(
++        input.characterID,
++        input.ownerCharacterID,
++        input.assignment && input.assignment.ownerCharacterID,
++      );
++      if (characterID <= 0) {
++        throw industrialBookmarkError("INDUSTRIAL_BOOKMARK_CHARACTER_REQUIRED");
++      }
++      const filters = {};
++      if (firstText(input.contractID)) {
++        filters.contractID = firstText(input.contractID);
++      }
++      if (input.siteID !== undefined && input.siteID !== null) {
++        filters.siteID = normalizeSiteID(input.siteID);
++      }
++      const found = listManagedBookmarks(characterID, filters);
++      return success({
++        folders: clone(found.folderViews.map((view) => view.folder)),
++        bookmarks: clone(found.bookmarks),
++      });
++    } catch (error) {
++      return failure(error);
++    }
++  }
++
++  return Object.freeze({
++    ensureOperationsFolder,
++    findOperationBookmarks,
++    removeOperationBookmark,
++    syncOperationBookmark,
++  });
++}
++
++const defaultService = createIndustrialHirelingBookmarkService();
++
++module.exports = {
++  MANAGED_SOURCE,
++  OPERATIONS_FOLDER_DESCRIPTION,
++  OPERATIONS_FOLDER_NAME,
++  createIndustrialHirelingBookmarkService,
++  ensureIndustrialOperationsFolder: defaultService.ensureOperationsFolder,
++  findIndustrialOperationBookmarks: defaultService.findOperationBookmarks,
++  removeIndustrialOperationBookmark: defaultService.removeOperationBookmark,
++  resolveAssignmentTarget,
++  syncIndustrialOperationBookmark: defaultService.syncOperationBookmark,
++};
+diff --git a/server/src/services/industrialHirelings/industrialHirelingCommand.js b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+index 272c5a4..59f9247 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingCommand.js
++++ b/server/src/services/industrialHirelings/industrialHirelingCommand.js
+@@ -16,6 +16,11 @@ const {
+ const {
+   startDefaultIndustrialHirelingScheduler,
+ } = require("./industrialHirelingScheduler");
++const {
++  formatBookmarkMessage,
++  removeContractBookmark,
++  syncContractBookmark,
++} = require("./industrialHirelingBookmarkLifecycle");
+ 
+ // chatCommands loads this module during normal server bootstrap. The scheduler
+ // performs no state I/O and creates no timer unless all relevant switches are on.
+@@ -257,6 +262,7 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+         assignedTargetID: resolveSessionShipID(session),
+       }, options.nowMs);
+       let runtimeMessage = "";
++      let bookmarkMessage = "";
+       if (result && result.success === true) {
+         const runtimeResult = hirelingRuntime.applyOrder(session, result.data, {
+           nowMs: options.nowMs,
+@@ -273,13 +279,22 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+           result.data = runtimeResult.data.contract;
+         }
+         runtimeMessage = String(runtimeResult.data && runtimeResult.data.message || "").trim();
++        const bookmarkOptions = {
++          bookmarkService: options.bookmarkService,
++          config: options.config,
++        };
++        const bookmarkResult = [ORDER.RETURN_HOME, ORDER.EMERGENCY_WITHDRAW].includes(order)
++          ? removeContractBookmark(resolved.contract, bookmarkOptions)
++          : syncContractBookmark(result.data, bookmarkOptions);
++        bookmarkMessage = formatBookmarkMessage(bookmarkResult);
+       }
+       return result && result.success === true
+         ? {
+             success: true,
+             message:
+               `${formatContractRef(result.data)} accepted order: ${formatOrder(result.data.order)}.` +
+-              (runtimeMessage ? ` ${runtimeMessage}` : ""),
++              (runtimeMessage ? ` ${runtimeMessage}` : "") +
++              (bookmarkMessage ? ` ${bookmarkMessage}` : ""),
+           }
+         : { success: false, message: formatError(result) };
+     }
+@@ -326,12 +341,27 @@ function executeIndustrialHirelingCommand(session, argumentText = "", options =
+         ? service.resume
+         : service.dismiss;
+     const result = method({ ownerCharacterID, contractID }, options.nowMs);
++    let bookmarkMessage = "";
++    if (result && result.success === true) {
++      const bookmarkOptions = {
++        bookmarkService: options.bookmarkService,
++        config: options.config,
++      };
++      const bookmarkResult = subcommand === "dismiss"
++        ? removeContractBookmark(resolved.contract, bookmarkOptions)
++        : subcommand === "resume"
++          ? syncContractBookmark(result.data, bookmarkOptions)
++          : null;
++      bookmarkMessage = bookmarkResult ? formatBookmarkMessage(bookmarkResult) : "";
++    }
+     return result && result.success === true
+       ? {
+           success: true,
+           message: subcommand === "dismiss"
+-            ? `${formatContractRef(resolved.contract)} dismissed. The contract is archived after safe stand-down.`
+-            : `${formatContractRef(result.data)} is now ${result.data.state}.`,
++            ? `${formatContractRef(resolved.contract)} dismissed. The contract is archived after safe stand-down.` +
++              (bookmarkMessage ? ` ${bookmarkMessage}` : "")
++            : `${formatContractRef(result.data)} is now ${result.data.state}.` +
++              (bookmarkMessage ? ` ${bookmarkMessage}` : ""),
+         }
+       : { success: false, message: formatError(result) };
+   }
+diff --git a/server/src/services/industrialHirelings/industrialHirelingScheduler.js b/server/src/services/industrialHirelings/industrialHirelingScheduler.js
+index cee4283..34fd6b1 100644
+--- a/server/src/services/industrialHirelings/industrialHirelingScheduler.js
++++ b/server/src/services/industrialHirelings/industrialHirelingScheduler.js
+@@ -29,6 +29,10 @@ function getDefaultHirelingRuntime() {
+   return require("./industrialHirelingRuntime").getDefaultIndustrialHirelingRuntime();
+ }
+ 
++function getDefaultBookmarkLifecycle() {
++  return require("./industrialHirelingBookmarkLifecycle");
++}
++
+ function createIndustrialHirelingScheduler(options = {}) {
+   const config = options.config || getDefaultConfig();
+   const now = typeof options.now === "function" ? options.now : Date.now;
+@@ -37,6 +41,7 @@ function createIndustrialHirelingScheduler(options = {}) {
+   let cargoCustody = options.cargoCustody || null;
+   let contractService = options.contractService || null;
+   let hirelingRuntime = options.hirelingRuntime || null;
++  let bookmarkLifecycle = options.bookmarkLifecycle || null;
+   let timer = null;
+   let passRunning = false;
+ 
+@@ -63,7 +68,12 @@ function createIndustrialHirelingScheduler(options = {}) {
+       const expiryResult = contractService.reconcileExpired(nowMs, {
+         maxJobs,
+         beforeArchive(contract, atMs) {
+-          return hirelingRuntime.standDown(null, contract, { nowMs: atMs });
++          const stoodDown = hirelingRuntime.standDown(null, contract, { nowMs: atMs });
++          if (stoodDown && stoodDown.success === true) {
++            if (!bookmarkLifecycle) bookmarkLifecycle = getDefaultBookmarkLifecycle();
++            bookmarkLifecycle.removeContractBookmark(contract, { config });
++          }
++          return stoodDown;
+         },
+       });
+       return {
+diff --git a/server/src/services/xCommand/xCommandIndustrialAdapter.js b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+index da24f15..5d8c6cc 100644
+--- a/server/src/services/xCommand/xCommandIndustrialAdapter.js
++++ b/server/src/services/xCommand/xCommandIndustrialAdapter.js
+@@ -15,6 +15,10 @@ const {
+ const {
+   executeIndustrialHirelingCommand,
+ } = require(path.join(__dirname, "../industrialHirelings/industrialHirelingCommand"));
++const {
++  formatBookmarkMessage,
++  syncContractBookmark,
++} = require(path.join(__dirname, "../industrialHirelings/industrialHirelingBookmarkLifecycle"));
+ 
+ function toPositiveInt(value, fallback = 0) {
+   const numeric = Math.trunc(Number(value) || 0);
+@@ -301,13 +305,19 @@ function assignMinerToSite(characterID, selector, input = {}, options = {}) {
+       message: `The mining site assignment was rejected (${String(assigned && assigned.errorMsg || "unknown error")}).`,
+     };
+   }
++  const bookmarkResult = syncContractBookmark(assigned.data, {
++    bookmarkService: options.bookmarkService,
++    config: activeConfig,
++  });
++  const bookmarkMessage = formatBookmarkMessage(bookmarkResult);
+   const materialized = runtime.applyOrder(session, assigned.data, { nowMs: options.nowMs });
+   if (!materialized || materialized.success !== true) {
+     return {
+       success: false,
+       errorMsg: "X_COMMAND_SITE_DEPLOYMENT_FAILED",
+       message:
+-        `The belt assignment was saved, but the miner could not deploy (${String(materialized && materialized.errorMsg || "unknown error")}).`,
++        `The belt assignment was saved, but the miner could not deploy (${String(materialized && materialized.errorMsg || "unknown error")}).` +
++        (bookmarkMessage ? ` ${bookmarkMessage}` : ""),
+       data: listForCharacter(characterID, {
+         ...options,
+         session,
+@@ -338,7 +348,7 @@ function assignMinerToSite(characterID, selector, input = {}, options = {}) {
+   }
+   return {
+     success: true,
+-    message: deploymentMessage,
++    message: deploymentMessage + (bookmarkMessage ? ` ${bookmarkMessage}` : ""),
+     data: listForCharacter(characterID, {
+       ...options,
+       session,

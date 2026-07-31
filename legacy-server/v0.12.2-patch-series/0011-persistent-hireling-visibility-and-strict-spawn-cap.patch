@@ -1,0 +1,186 @@
+diff --git a/server/scripts/verifyIndustrialHirelingRemoteSites.js b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+index 134e3dc..fbd1bb1 100644
+--- a/server/scripts/verifyIndustrialHirelingRemoteSites.js
++++ b/server/scripts/verifyIndustrialHirelingRemoteSites.js
+@@ -1315,6 +1315,7 @@ function verifyManagedGroupPhysicalShipLimit() {
+   let groupCalls = [];
+   let batchCalls = [];
+   let destroyCalls = [];
++  let overExpandBatch = false;
+   const controllers = new Map();
+   function makeSpawned(profileID) {
+     const entity = {
+@@ -1345,6 +1346,15 @@ function verifyManagedGroupPhysicalShipLimit() {
+     };
+     npcService.spawnNpcBatchInSystem = (_systemID, options) => {
+       batchCalls.push(clone(options));
++      const spawned = overExpandBatch
++        ? [
++          makeSpawned(options.profileQuery),
++          makeSpawned(options.profileQuery),
++          makeSpawned(options.profileQuery),
++          makeSpawned(options.profileQuery),
++          makeSpawned(options.profileQuery),
++        ]
++        : [makeSpawned(options.profileQuery)];
+       return {
+         success: true,
+         data: {
+@@ -1352,7 +1362,7 @@ function verifyManagedGroupPhysicalShipLimit() {
+           selectionID: options.profileQuery,
+           selectionName: options.profileQuery,
+           requestedAmount: options.amount,
+-          spawned: [makeSpawned(options.profileQuery)],
++          spawned,
+           partialFailure: null,
+         },
+       };
+@@ -1405,6 +1415,30 @@ function verifyManagedGroupPhysicalShipLimit() {
+     assert.equal(batchCalls.length, 1);
+     assert.equal(batchCalls[0].profileQuery, "ore_mining_venture");
+     assert.equal(batchCalls[0].amount, 1);
++    assert.equal(batchCalls[0].preferPools, false);
++
++    miningOperations._testing.clearState();
++    batchCalls = [];
++    destroyCalls = [];
++    overExpandBatch = true;
++    const guardedMiner = miningOperations._testing.spawnFleetWing(
++      scene.systemID,
++      centerTarget,
++      {
++        amount: 1,
++        profileQuery: "npc_mining_ops_highsec",
++        physicalShipLimit: 1,
++        warpIn: false,
++      },
++    );
++    assert.equal(guardedMiner.success, true);
++    assert.equal(guardedMiner.data.spawned.length, 1);
++    assert.equal(
++      destroyCalls.length,
++      4,
++      "a regressed profile resolver must not leak hulls past the physical limit",
++    );
++    overExpandBatch = false;
+ 
+     miningOperations._testing.clearState();
+     groupCalls = [];
+@@ -1578,6 +1612,27 @@ function verifyManagedGroupPhysicalShipLimit() {
+   }
+ }
+ 
++function verifyHirelingsAreExcludedFromGenericCombatDormancy() {
++  const {
++    isCombatDormantControllerRecord,
++  } = require(path.join(__dirname, "../src/space/npc/npcCombatDormancy"));
++  const ordinaryManagedCombatNpc = {
++    runtimeKind: "nativeCombat",
++    entityType: "npc",
++    operatorKind: "mission_encounter",
++  };
++  const industrialHireling = {
++    ...ordinaryManagedCombatNpc,
++    operatorKind: "industrial_hireling",
++  };
++  assert.equal(isCombatDormantControllerRecord(ordinaryManagedCombatNpc), true);
++  assert.equal(
++    isCombatDormantControllerRecord(industrialHireling),
++    false,
++    "anchor relevance must not dematerialize a hireling managed by the contract lifecycle",
++  );
++}
++
+ verifyCatalogAndPublicSurvey();
+ verifyPersistenceAndRemoteMaterialization();
+ verifyFailedDeploymentRollsBackIdentity();
+@@ -1588,5 +1643,6 @@ verifyXCommandStateChangedMessaging();
+ verifyMissingFleetHullLossStaysStandby();
+ verifyDirectHaulerHullLossStaysStandby();
+ verifyManagedGroupPhysicalShipLimit();
++verifyHirelingsAreExcludedFromGenericCombatDormancy();
+ 
+ console.log("Industrial hireling remote-site verification passed.");
+diff --git a/server/src/services/mining/miningNpcOperations.js b/server/src/services/mining/miningNpcOperations.js
+index 4f6b02e..24203cc 100644
+--- a/server/src/services/mining/miningNpcOperations.js
++++ b/server/src/services/mining/miningNpcOperations.js
+@@ -2467,6 +2467,10 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+           ...sharedSpawnOptions,
+           profileQuery: cappedProfileIDs[index],
+           amount: 1,
++          // The capped plan has already selected an exact profile. Do not let
++          // the generic batch resolver reinterpret that profile as a broader
++          // mining pool when aliases overlap.
++          preferPools: false,
+         });
+         if (
+           !profileSpawnResult.success ||
+@@ -2483,7 +2487,29 @@ function spawnFleetWing(systemID, centerTarget, options = {}) {
+           };
+           break;
+         }
+-        spawned.push(...profileSpawnResult.data.spawned);
++        const profileSpawned = profileSpawnResult.data.spawned;
++        spawned.push(profileSpawned[0]);
++        // A capped managed fleet must remain capped even if a future profile
++        // resolver regresses and expands one exact-profile request into a
++        // group. Retain the requested hull and immediately remove any extras.
++        for (const unexpectedEntry of profileSpawned.slice(1)) {
++          const unexpectedEntityID = normalizePositiveInteger(
++            unexpectedEntry && unexpectedEntry.entity && unexpectedEntry.entity.itemID,
++            0,
++          );
++          if (unexpectedEntityID > 0) {
++            npcService.destroyNpcControllerByEntityID(unexpectedEntityID, {
++              removeContents: true,
++            });
++          }
++        }
++        if (profileSpawned.length > 1) {
++          partialFailure = {
++            failedAt: index + 1,
++            errorMsg: "NPC_PROFILE_SPAWN_EXCEEDED_PHYSICAL_LIMIT",
++            removedUnexpectedCount: profileSpawned.length - 1,
++          };
++        }
+         if (profileSpawnResult.data.partialFailure) {
+           partialFailure = profileSpawnResult.data.partialFailure;
+           break;
+diff --git a/server/src/space/npc/npcCombatDormancy.js b/server/src/space/npc/npcCombatDormancy.js
+index 58b8280..f639d73 100644
+--- a/server/src/space/npc/npcCombatDormancy.js
++++ b/server/src/space/npc/npcCombatDormancy.js
+@@ -10,6 +10,9 @@ const {
+ } = require(path.join(__dirname, "./npcBehaviorLoop"));
+ 
+ const NPC_COMBAT_DORMANCY_RECENT_AGGRESSION_GRACE_MS = 15_000;
++const EXTERNALLY_MANAGED_OPERATOR_KINDS = new Set([
++  "industrial_hireling",
++]);
+ 
+ function toFiniteNumber(value, fallback = 0) {
+   const numeric = Number(value);
+@@ -94,6 +97,14 @@ function isCombatDormantControllerRecord(controllerRecord) {
+   const entityType = String(controllerRecord.entityType || "").trim().toLowerCase();
+   const startupRuleID = String(controllerRecord.startupRuleID || "").trim();
+   const operatorKind = String(controllerRecord.operatorKind || "").trim();
++  // Industrial hirelings have their own observer-driven physical/virtual
++  // lifecycle. Treating them as generic dormant combat NPCs lets anchor
++  // relevance dematerialize a miner as soon as it lands at a belt that is not
++  // on the observer's current grid. The hireling runtime then mistakes the
++  // missing controller for a destroyed hull and moves the contract to standby.
++  if (EXTERNALLY_MANAGED_OPERATOR_KINDS.has(operatorKind)) {
++    return false;
++  }
+   return (
+     runtimeKind === "nativeCombat" &&
+     (entityType === "npc" || entityType === "concord") &&
+@@ -378,6 +389,7 @@ function dematerializeDormantCombatControllersForScene(scene, options = {}) {
+ 
+ module.exports = {
+   NPC_COMBAT_DORMANCY_RECENT_AGGRESSION_GRACE_MS,
++  EXTERNALLY_MANAGED_OPERATOR_KINDS,
+   isCombatDormancyEnabled,
+   isCombatStartupRuleDormancyEligible,
+   isCombatDormantControllerRecord,
