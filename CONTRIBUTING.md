@@ -8,9 +8,11 @@ best changes are small, testable, and explicit about compatibility.
 - Add live adapters for Contracts, Production, Salvage, or broader Logistics.
 - Improve narrow-screen and keyboard map behavior.
 - Remove or replace unused site scaffold code without breaking either build.
-- Port the server reference onto the current public Living Universe release.
-- Build a clean installer, rollback path, and Docker/native test matrix for
-  that overlay.
+- Extend the current bridge with adapters for preview-only modules.
+- Add the remaining Docker/native first-start, second-start, real-client, and
+  sustained-soak automation.
+- Prepare a new hash-locked overlay when Living Universe publishes a later
+  release.
 
 ## Pull requests
 
@@ -20,8 +22,10 @@ best changes are small, testable, and explicit about compatibility.
 3. Run `npm ci` and `npm run check`.
 4. Add or update tests for behavior and security changes.
 5. Do not commit tokens, local configuration, game stores, upstream server
-   trees, generated bundles, or personal deployment metadata.
+   trees, or personal deployment metadata. The one generated artifact that is
+   intentional is the versioned static UI under the bridge payload.
 
 For server work, state the exact EveJS and Living Universe versions tested.
-Do not call a reference overlay installable until it passes the gate in
+For bridge changes, update the manifest hashes and repeat the clean install,
+focused verification, listener smoke, and exact rollback gate described in
 `docs/INTEGRATION.md`.
